@@ -114,16 +114,17 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['abilities']['recordCfg'], ['ai_extend'])
 
     def test_marks_match_the_pages_of_the_official_app(self):
-        def marked(led, push, **wifi):
+        def marked(led, push, model, **wifi):
             raw = {'abilities': {'ledCtrl': str(led), 'pushAlarm': str(push)}, 'wifi': wifi,
                    'light': {'preview_auto': '0', 'schedule.startHour / startMin / endHour / endMin': '18 0 6 0'},
                    'detection': {'AiDetectCfg[other].area': '100', 'AiDetectCfg[people].area': '100'}}
-            return camera.assess_settings(raw, {'wifi_channel': 1})
-        wired, battery = marked(38, 7, type='2'), marked(4111, 43, type='1')
+            return camera.assess_settings(raw, {'model': model, 'wifi_channel': 1})
+        wired, battery = marked(38, 7, 'RLC-810WA', type='2'), marked(4111, 43, 'Argus 3 Ultra', type='1')
         self.assertEqual(wired['template'], ['status_led', 'light/preview_auto', 'push_rich', 'detection/AiDetectCfg[other].area'])
         self.assertEqual(battery['template'], ['light/schedule.startHour / startMin / endHour / endMin', 'push_interval',
                                                'detection/AiDetectCfg[other].area'])
         self.assertEqual((wired['invalid'], battery['invalid']), (['wifi_channel'], []))
+        self.assertEqual(marked(38, 7, 'E1 Pro', type='2')['invalid'], [])  # An untested model.
 
     def test_usable_values_are_not_marked(self):
         raw = {'abilities': {'newIspCfg': str(1 << 2 | 1 << 11 | 1 << 14)}, 'image': {'Exposure.gainLevel': '50'},

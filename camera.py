@@ -355,10 +355,13 @@ async def read_settings(client, info, spec):
     for field in ('signal', 'battery', 'clock', 'clock_offset_seconds'):
         if overview.get(field) is not None:
             values[field] = overview[field]
-    for port, enabled in overview.get('ports', {}).items():
-        if enabled in (0, 1):
-            values['port_' + port] = bool(enabled)
-    if not spec.battery and 'ports' not in overview['errors']:
+    if spec.battery:
+        try:
+            async with asyncio.timeout(7):
+                await bc.get_ports()
+        except Exception as exc:
+            result['errors']['ports'] = error_code(exc)
+    if 'ports' not in result['errors']:
         for service in ('server', 'http', 'https', 'rtmp', 'rtsp', 'onvif'):
             port = bc._ports.get(service, {})
             if 'enable' in port:
@@ -690,8 +693,11 @@ def assess_settings(raw, values=None):
         invalid += rows('power')
     if (number('detection', 'maxAlarmTime') or 0) < 0:
         invalid.append('detection/maxAlarmTime')
-    if number('wifi', 'type') == 2 and (values or {}).get('wifi_channel', 36) <= 14:
-        invalid.append('wifi_channel')  # These channels do not exist at 5 GHz.
+    values = values or {}
+    # Band code 2 is confirmed as 5 GHz for the tested models only. These channels do not exist at 5 GHz.
+    if (values.get('model') in SUPPORTED_MODELS and number('wifi', 'type') == 2
+            and values.get('wifi_channel', 36) <= 14):
+        invalid.append('wifi_channel')
     return {'abilities': abilities, 'template': list(dict.fromkeys(template)), 'invalid': invalid}
 
 

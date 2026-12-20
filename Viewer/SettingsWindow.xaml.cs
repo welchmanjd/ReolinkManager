@@ -143,6 +143,7 @@ public partial class SettingsWindow : Window
             {
                 string path = key + "/" + name, mark = Mark(path);
                 var (label, text) = SettingMeanings.Describe(path, value.ToString(), settings.Assessment?.Abilities.GetValueOrDefault(name));
+                if (path == "wifi/type" && !_camera.IsTested) label = Ui.T("接続中のWi-Fi帯域（推定）");
                 // Do not attach a unit or a meaning to a meaningless number.
                 if (settings.Assessment?.Invalid.Contains(path) == true) text = value.ToString();
                 Row(name, label, text + mark, mark.Length > 0 ? '-' : SettingMeanings.Editable(path),
@@ -220,7 +221,7 @@ public partial class SettingsWindow : Window
         Add("ntp_interval", Ui.T("NTP同期間隔（機器の値）"));
         Add("login_lock", Ui.T("ログイン失敗時のロックアウト"));
         Add("users", Ui.T("カメラのユーザーと権限"));
-        Add("auto_update", Ui.T("ファームウェアの自動更新"));
+        Add("auto_update", Ui.T("ファームウェアの自動更新"), missing: Ui.T("未取得（このアプリは未対応）"));
         Add("latest_status", Ui.T("カメラが返した更新情報"), onOff: (Ui.T("新しいバージョンあり"), Ui.T("新しいバージョンの報告なし")));
         Add("smart_link", Ui.T("スマートリンクの登録数"), Ui.T(" 件"));
         Add("smart_link_modes", Ui.T("スマートリンクのモード（機器の値）"));
@@ -240,7 +241,9 @@ public partial class SettingsWindow : Window
         Add("net_dns2", Ui.T("代替DNS"));
         Add("net_dhcp", "DHCP");
         Add("wifi_ssid", Ui.T("接続中のWi-Fi（SSID）"));
-        Add("wifi_channel", Ui.T("Wi-Fiチャンネル"));
+        // The cameras seen so far answer 1 at either band, so do not present it as the connected channel.
+        Add("wifi_channel", Ui.T("Wi-Fiチャンネル（機器の値）"), number: value => Mark("wifi_channel").Length > 0
+            ? $"{value}" : Ui.F($"{value}（接続中のチャンネルとは限りません）"));
         Add("wifi_band_policy", Ui.T("Wi-Fi帯域の設定"), number: value => value switch
         {
             1 => Ui.T("自動"), 4 => Ui.T("2.4 GHzのみ"), _ => Ui.F($"機器の設定値 {value}")
@@ -260,13 +263,15 @@ public partial class SettingsWindow : Window
             {
                 0 => Ui.T("放電中"), 1 => Ui.T("充電中"), 2 => Ui.T("充電完了"), _ => Ui.T("未取得")
             });
+            Add("battery_level_history", Ui.T("電池残量の履歴"), missing: Ui.T("未取得（このアプリは未対応）"));
+            Add("battery_usage_history", Ui.T("稼働時間の履歴"), missing: Ui.T("未取得（読み取り方法未確認）"));
             AddUninterpreted("battery");
             AddUninterpreted("power");
         }
-        else
+        foreach (var (key, name) in new[] { ("server", Ui.T("基本サービス")), ("http", "HTTP"), ("https", "HTTPS"),
+                     ("rtmp", "RTMP"), ("rtsp", "RTSP"), ("onvif", "ONVIF") })
         {
-            foreach (var (key, name) in new[] { ("server", Ui.T("基本サービス")), ("http", "HTTP"), ("https", "HTTPS"),
-                         ("rtmp", "RTMP"), ("rtsp", "RTSP"), ("onvif", "ONVIF") })
+            if (!_camera.IsBattery || key is "http" or "https" || settings.Values.ContainsKey("port_" + key))
             {
                 Add("port_" + key, name);
                 Add("port_" + key + "_number", Ui.F($"{name}のポート番号"));
@@ -313,7 +318,7 @@ public partial class SettingsWindow : Window
         Add("osd_time", Ui.T("映像に日時を表示"));
         Add("osd_time_position", Ui.T("映像上の日時の位置"));
         Add("osd_watermark", Ui.T("ロゴ透かし"));
-        Add("motion_mark", Ui.T("モーションマーク"));
+        Add("motion_mark", Ui.T("モーションマーク"), missing: Ui.T("未取得（読み取り方法未確認）"));
         Add("privacy_mask", Ui.T("プライバシーマスク"));
         Add("privacy_regions", Ui.T("プライバシーマスクの登録範囲"), Ui.T(" 件"));
         Add("image_flip", Ui.T("上下反転"));

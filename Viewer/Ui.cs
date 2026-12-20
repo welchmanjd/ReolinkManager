@@ -124,6 +124,7 @@ Wi-Fiの接続モード|Wi-Fi mode
 左下|Bottom left
 左端|Left
 接続中のWi-Fi帯域|Connected Wi-Fi band
+接続中のWi-Fi帯域（推定）|Connected Wi-Fi band (inferred)
 日時の横位置|Timestamp horizontal position
 日時の縦位置|Timestamp vertical position
 日時の背景色|Timestamp background
@@ -246,7 +247,12 @@ VLCの読み込みに失敗しました。64ビット版のVLCを確認してく
 電波強度を確認できませんでした|Could not check the Wi-Fi signal
 接続中の電波は取得できませんでした|Connected signal unavailable
 周辺にある同じ名前の電波|Nearby signals with the same name
-Wi-Fiチャンネル|Wi-Fi channel
+Wi-Fiチャンネル（機器の値）|Wi-Fi channel (device value)
+{0}（接続中のチャンネルとは限りません）|{0} (may not be the connected channel)
+電池残量の履歴|Battery level history
+稼働時間の履歴|Camera usage history
+未取得（読み取り方法未確認）|Unavailable (read method unconfirmed)
+未取得（このアプリは未対応）|Unavailable (not supported by this app)
 電波強度を確認|Check Wi-Fi signal
 Wi-Fi帯域の設定|Wi-Fi band preference
 Wi-Fi電波強度|Connected Wi-Fi signal

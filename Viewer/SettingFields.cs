@@ -45,6 +45,8 @@ internal static class SettingFields
             ["battery"] = ("BatteryInfo.batteryPercent", '-'),
             ["battery_temp"] = ("BatteryInfo.temperature", '-'),
             ["battery_state"] = ("BatteryInfo.chargeStatus", '-'),
+            ["battery_level_history"] = ("—", '-'),
+            ["battery_usage_history"] = ("—", '-'),
             ["sd_capacity"] = ("HddInfo.capacity / capacityM", '-'),
             ["sd_free"] = ("HddInfo.remainSize / remainSizeM", '-'),
             ["sd_formatted"] = ("HddInfo.format", '-'),
