@@ -1,0 +1,347 @@
+"""Local-only regression tests. These never read the user's login file."""
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import camera
+import extra_settings
+from xml.etree import ElementTree as ET
+
+
+SPECS = {
+    'camera1': camera.CameraSpec('192.0.2.10', 'Camera 1', 'RLC-810WA'),
+    'camera2': camera.CameraSpec('192.0.2.11', 'Camera 2', 'RLC-810WA'),
+    'camera3': camera.CameraSpec('192.0.2.12', 'Camera 3', 'Argus 3 Ultra', battery=True),
+}
+
+
+class CameraTests(unittest.IsolatedAsyncioTestCase):
+    def test_wifi_scan_filters_exact_ssid_and_keeps_all_matching_candidates(self):
+        nets = [('Example Wi-Fi', '-59'), ('Example Wi-Fi', '-68'), ('Example Wi-Fi', '-59'),
+                ('Guest Wi-Fi', '-40'), ('Example Wi-Fi', '100'), ('Example Wi-Fi', 'unknown')]
+        body = ''.join(f'<udid><name>{name}</name><signal>{signal}</signal></udid>' for name, signal in nets)
+        result = camera.wifi_scan_result(f'<body><Wifi><udidList>{body}</udidList></Wifi></body>', 'Example Wi-Fi')
+        self.assertEqual((result['count'], result['min_dbm'], result['max_dbm']), (3, -68, -59))
+
+    def test_schedule_zero_is_reported_and_invalid_formats_are_ignored(self):
+        body = f'''<body><Record><enable>1</enable><typeScheduleList>
+          <item><type>MD</type><valueTable>{'0' * 168}</valueTable></item>
+          <item><type>people</type><valueTable>{'1' * 168}</valueTable></item>
+          <item><type>vehicle</type><valueTable>2</valueTable></item>
+        </typeScheduleList></Record></body>'''
+        self.assertEqual(camera.project_schedule(ET.fromstring(body), 'Record', 'recording', 'schedule'),
+                         {'recording': True, 'schedule': {'MD': 0, 'people': 168}})
+        detailed = camera.project_schedule(ET.fromstring(body), 'Record', 'recording', 'schedule', detail=True)
+        self.assertEqual(detailed['schedule_hours'], {'MD': '0' * 168, 'people': '1' * 168})
+
+    def test_notification_configuration_projects_status_without_credentials(self):
+        root = ET.fromstring('''<body>
+          <Email><smtpServer>smtp.example.test</smtpServer><address1>person@example.test</address1>
+            <password>smtp-secret</password><loginUser>login-secret</loginUser></Email>
+          <Ftp><server></server><port>21</port><onlyFtps>1</onlyFtps>
+            <userName>ftp-user</userName><password>ftp-secret</password></Ftp>
+        </body>''')
+        self.assertEqual(camera.email_settings(root), {'email_recipient_count': 1, 'email_host': 'smtp.example.test'})
+        self.assertEqual(camera.ftp_settings(root), {'ftp_server_configured': False, 'ftp_port': 21, 'ftp_require_tls': True})
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        # Never depend on the cameras configured on this PC.
+        for patcher in (patch.dict(camera.CAMERAS, SPECS, clear=True), patch.object(camera, 'ROOT', self.root),
+                        patch.object(camera, 'LOCAL', self.root), patch.object(camera, 'CREDENTIALS', self.root / 'login.txt')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_any_number_and_order_of_cameras(self):
+        cameras = camera.configured_cameras({'cameras': {
+            'garden': {'ip': '192.0.2.1', 'model': 'Argus 3 Ultra'},
+            'a': {'ip': '192.0.2.2', 'name': 'Gate', 'model': 'RLC-810WA'},
+            'b': {'ip': '192.0.2.3', 'battery': True},
+            'c': {'ip': '192.0.2.4', 'model': 'Other'},
+            '../escape': {'ip': '192.0.2.5'}, 'broken': None}})
+        self.assertEqual(list(cameras), ['garden', 'a', 'b', 'c'])
+        self.assertEqual([spec.battery for spec in cameras.values()], [True, False, True, False])
+        self.assertEqual((cameras['garden'].port, cameras['b'].port), (48217, 48218))
+        self.assertEqual((cameras['b'].model, cameras['b'].name), ('', ''))
+        for config in ({}, {'cameras': []}, {'cameras': None}):
+            self.assertEqual(camera.configured_cameras(config), {})
+
+    def test_text_login_format(self):
+        path = self.root / 'login.txt'
+        path.write_text('カメラのパスワードは「dummy !%&」\nユーザー名は「sample」', encoding="utf-8-sig")
+        self.assertEqual(camera.credentials('camera1'), ('sample', 'dummy !%&'))
+        path.write_text('パスワードは「dummy」', encoding='utf-8')
+        with self.assertRaises(camera.CredentialsFormatError):
+            camera.credentials('camera1')
+
+    def test_camera_login_takes_precedence_and_never_falls_back_when_incomplete(self):
+        (self.root / 'login.txt').write_text('ユーザー名は「text」\nパスワードは「t」', encoding='utf-8')
+        stored = self.root / 'credentials.json'
+        logins = {'cameras': {'camera2': {'username': 'own', 'password': 'o'}, 'camera3': {'username': 'own'}}}
+        stored.write_text(json.dumps(logins), encoding='utf-8')
+        self.assertEqual(camera.credentials('camera1'), ('text', 't'))
+        self.assertEqual(camera.credentials('camera2'), ('own', 'o'))
+        with self.assertRaises(camera.CredentialsFormatError):
+            camera.credentials('camera3')
+        stored.write_text(json.dumps(logins | {'username': 'shared', 'password': 's'}), encoding='utf-8')
+        self.assertEqual(camera.credentials('camera1'), ('shared', 's'))
+        self.assertEqual(camera.credentials('camera2'), ('own', 'o'))
+        for broken in ('[]', '{"cameras": []}', '{"cameras": {"camera1": "x"}}', '{"username": "only"}', '{'):
+            stored.write_text(broken, encoding='utf-8')
+            with self.assertRaises(camera.CredentialsFormatError):
+                camera.credentials('camera1')
+
+    def test_template_and_invalid_values_are_marked(self):
+        raw = {'abilities': {'newIspCfg': '22467', 'aitype': '3703', 'ledCtrl': '4111', 'recordCfg': '309'},
+               'image': {'Exposure.gainLevel': '50', 'bdNight.mode': 'auto', 'BLC.mode': 'backLight'},
+               'detection': {'smartTrackModeAbility': '0', 'smartTrackPt': '1', 'interval': '5', 'maxAlarmTime': '-16'},
+               'light': {'preview_auto': '0'},
+               'power': {'batteryMode': '0', 'pirEnable': '65664'}}
+        result = camera.assess_settings(raw)
+        self.assertEqual(result['template'], ['image/Exposure.gainLevel', 'image_exposure', 'image_tint',
+                                              'detection/smartTrackModeAbility', 'detection/smartTrackPt'])
+        self.assertEqual(result['invalid'], ['power/batteryMode', 'power/pirEnable', 'detection/maxAlarmTime'])
+        self.assertEqual(result['abilities']['aitype'], ['people', 'vehicle', 'dog_cat', 'other', 'sensitivity'])
+        self.assertIn('spotlight', result['abilities']['ledCtrl'])
+        self.assertEqual(result['abilities']['recordCfg'], ['ai_extend'])
+
+    def test_marks_match_the_pages_of_the_official_app(self):
+        def marked(led, push, **wifi):
+            raw = {'abilities': {'ledCtrl': str(led), 'pushAlarm': str(push)}, 'wifi': wifi,
+                   'light': {'preview_auto': '0', 'schedule.startHour / startMin / endHour / endMin': '18 0 6 0'},
+                   'detection': {'AiDetectCfg[other].area': '100', 'AiDetectCfg[people].area': '100'}}
+            return camera.assess_settings(raw, {'wifi_channel': 1})
+        wired, battery = marked(38, 7, type='2'), marked(4111, 43, type='1')
+        self.assertEqual(wired['template'], ['status_led', 'light/preview_auto', 'push_rich', 'detection/AiDetectCfg[other].area'])
+        self.assertEqual(battery['template'], ['light/schedule.startHour / startMin / endHour / endMin', 'push_interval',
+                                               'detection/AiDetectCfg[other].area'])
+        self.assertEqual((wired['invalid'], battery['invalid']), (['wifi_channel'], []))
+
+    def test_usable_values_are_not_marked(self):
+        raw = {'abilities': {'newIspCfg': str(1 << 2 | 1 << 11 | 1 << 14)}, 'image': {'Exposure.gainLevel': '50'},
+               'detection': {'smartTrackModeAbility': '14', 'smartTrack': '1'}, 'light': {'preview_auto': '0'},
+               'power': {'batteryMode': '3', 'pirEnable': '1', 'recEnable': '0'}}
+        result = camera.assess_settings(raw)
+        self.assertEqual((result['template'], result['invalid']), ([], []))
+        self.assertEqual(camera.assess_settings({}), {'abilities': {}, 'template': [], 'invalid': []})
+        self.assertIn('light/preview_auto', camera.assess_settings(
+            {'abilities': {'ledCtrl': '1'}, 'light': {'preview_auto': '0'}})['template'])
+
+    def test_starts_the_way_the_viewer_starts_it(self):
+        script = Path(camera.__file__).resolve()
+        with TemporaryDirectory() as folder:  # Isolated mode, from another folder.
+            result = subprocess.run([sys.executable, '-I', '-B', str(script), '--help'], cwd=folder, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_extra_reads_are_reads_and_parse_empty_replies(self):
+        # Commands that write a setting or start an action, from the public protocol notes.
+        actions = {2, 18, 19, 23, 25, 36, 39, 41, 43, 45, 47, 51, 53, 55, 57, 59, 65, 66, 67, 69, 71, 77, 82, 84, 92, 98, 99, 100,
+                   103, 105, 107, 141, 191, 194, 209, 211, 213, 216, 218, 225, 229, 231, 263, 265, 287, 288, 290, 295, 297, 300,
+                   331, 341, 343, 349, 428, 435, 440, 487, 575, 595, 602, 610, 627, 629, 656, 667, 764, 772, 805, 807}
+        commands = [command for _, command, _, _ in extra_settings.EXTRA_READS]
+        self.assertFalse(actions & set(commands))
+        self.assertEqual(len(commands), len(set(commands)))
+        for _, command, channel, parse in extra_settings.EXTRA_READS:
+            self.assertIn(channel, (None, 0))
+            self.assertEqual(parse(ET.fromstring('<body/>')), {}, command)
+
+    def test_extra_values_keep_the_device_text(self):
+        parse = {command: parse for _, command, _, parse in extra_settings.EXTRA_READS}
+        self.assertEqual(parse[101](ET.fromstring(
+            '<body><AutoReboot><enable>1</enable><weekDay>Sunday</weekDay><hour>2</hour><minute>0</minute></AutoReboot></body>')),
+            {'AutoReboot.enable': '1', 'AutoReboot.weekDay / hour / minute': 'Sunday 2 0'})
+        self.assertEqual(parse[101](ET.fromstring('<body><AutoReboot><enable>1</enable><hour>2</hour></AutoReboot></body>')),
+                         {'AutoReboot.enable': '1'})
+        table = ('<encodeTable><type>mainStream</type><resolution><width>{0}</width><height>{1}</height></resolution>'
+                 '<videoEncType>{2}</videoEncType><framerateTable>{3}</framerateTable><bitrateTable>1,2</bitrateTable></encodeTable>')
+        result = parse[146](ET.fromstring('<body><StreamInfoList><StreamInfo>' + table.format(3840, 2160, 1, '20,10')
+                                          + table.format(2560, 1440, 0, '30') + '</StreamInfo></StreamInfoList></body>'))
+        self.assertEqual(result, {'encodeTable[mainStream].resolution / videoEncType': '3840 2160 1,2560 1440 0',
+                                  'encodeTable[mainStream].bitrateTable': '1,2'})
+        users = extra_settings.online_users(ET.fromstring(
+            '<body><OnlineUserList><OnlineUser><userName>sample</userName><userLevel>1</userLevel><ipAddress>192.0.2.5</ipAddress>'
+            '</OnlineUser><OnlineUser><userName>guest</userName><userLevel>2</userLevel></OnlineUser></OnlineUserList></body>'))
+        self.assertEqual(users, {'online_users': 'sample（管理者） 192.0.2.5\nguest（ユーザー）'})
+        default = ET.fromstring('<body><VideoInput><bright>128</bright><hue>1</hue></VideoInput></body>')
+        current = ET.fromstring('<body><VideoInput><bright>90</bright><hue>1</hue><new>1</new></VideoInput></body>')
+        self.assertEqual(extra_settings.image_changes(current, default), {'VideoInput / InputAdvanceCfg': 'bright 128 90'})
+        self.assertEqual(extra_settings.image_changes(default, default), {'VideoInput / InputAdvanceCfg': 'none'})
+
+    def test_detection_area_ignores_padding_and_rejects_unexpected_tables(self):
+        # 60 of 96 columns and 33 of 64 rows are in use. "/" holds six active cells and "A" holds none.
+        self.assertEqual(extra_settings.area_percent(('/' * 10 + 'A' * 6) * 64, 60, 33, 96, 64), 100)
+        self.assertEqual(extra_settings.area_percent(('/' * 5 + 'A' * 11) * 64, 60, 33, 96, 64), 50)
+        self.assertEqual(extra_settings.area_percent('/' * 1340, 120, 67), 100)
+        for table, *size in (('/' * 1336, 120, 67), ('*' * 1340, 120, 67), ('', 120, 67), ('/' * 1340, 0, 0), ('AAAA', 60, 33)):
+            self.assertIsNone(extra_settings.area_percent(table, *size))
+
+    def test_functions_that_the_camera_lacks_are_marked(self):
+        raw = {'abilities': {'aitype': str(1 << 1 | 1 << 6), 'ptzType': '0'}, 'ptz': {'PtzGuard.timeout': '60'},
+               'detection': {'AiDetectCfg[face].area': '100', 'AiDetectCfg[other].area': '100'},
+               'wifi': {'mode': 'station'}, 'remote': {'LinkType.type': 'PPPOE', 'PTOP.enable': '1'}}
+        self.assertEqual(camera.assess_settings(raw)['template'],
+                         ['ptz/PtzGuard.timeout', 'detection/AiDetectCfg[face].area', 'remote/LinkType.type',
+                          'detection/AiDetectCfg[other].area'])
+        raw['abilities']['ptzType'] = '2'
+        self.assertNotIn('ptz/PtzGuard.timeout', camera.assess_settings(raw)['template'])
+
+    async def test_unknown_key_never_connects(self):
+        with patch.object(camera, 'Host') as host, patch.object(camera, 'credentials') as credentials:
+            with self.assertRaises(KeyError):
+                async with camera.camera('unconfigured'):
+                    self.fail()
+            host.assert_not_called()
+            credentials.assert_not_called()
+
+    async def test_model_is_compared_only_when_configured(self):
+        untested = camera.CameraSpec('192.0.2.20')
+        with patch.object(camera, 'Host') as host, patch.dict(camera.CAMERAS, camera4=untested), \
+                patch.object(camera, 'credentials', return_value=('sample', 'dummy')):
+            fake = host.return_value
+            fake.logout = AsyncMock()
+            fake.baichuan = AsyncMock()
+            fake.baichuan.get_info.return_value = {'type': 'Another model', 'name': 'Any name'}
+            async with camera.camera('camera4') as (_, info):
+                self.assertEqual(info['type'], 'Another model')
+
+    async def test_default_skips_battery_camera(self):
+        with patch('sys.argv', ['camera.py', 'refresh']), patch('builtins.print'), \
+                patch.object(camera, 'inspect_camera', new_callable=AsyncMock) as inspect:
+            inspect.return_value = {'errors': {}}
+            self.assertEqual(await camera.main(), 0)
+            self.assertEqual([c.args[0] for c in inspect.await_args_list], ['camera1', 'camera2'])
+
+    async def test_battery_camera_local_udp(self):
+        spec = camera.CameraSpec('192.0.2.17', 'Camera 3', 'Argus 3 Ultra', battery=True, port=48218)
+        (self.root / 'camera3.uid').write_text('X'*16)
+        with patch.object(camera, 'Host') as host, patch.object(camera, 'BaichuanUdpConnection') as udp, \
+                patch.dict(camera.CAMERAS, camera3=spec), \
+                patch.object(camera, 'credentials', return_value=('sample', 'dummy')):
+            fake = host.return_value
+            fake.uid = 'X'*16
+            fake.logout = AsyncMock()
+            fake.baichuan = AsyncMock()
+            fake.baichuan.get_info.return_value = {'type': 'Argus 3 Ultra', 'name': 'Camera 3'}
+            udp.return_value.connection_open = False
+            async with camera.camera('camera3') as (client, _):
+                self.assertIs(client, fake)
+            self.assertEqual(udp.call_args.args[:2], (spec.ip, 48218))
+            self.assertEqual(host.call_args.kwargs['uid'], 'X'*16)
+            self.assertEqual(host.call_args.kwargs['bc_connection'], camera.ConnectionEnum.udp)
+            self.assertTrue(host.call_args.kwargs['bc_only'])
+            fake.baichuan.login.assert_awaited_once()
+            fake.logout.assert_awaited_once()
+
+    async def test_battery_camera_timeout_does_not_submit_credentials(self):
+        with patch.object(camera, 'Host') as host, patch.object(camera, 'BaichuanUdpConnection') as udp, \
+                patch.object(camera, 'credentials', return_value=('sample', 'dummy')), \
+                patch.object(camera, 'battery_uid', return_value='X'*16):
+            fake = host.return_value
+            fake.logout = AsyncMock()
+            fake.baichuan = AsyncMock()
+            fake.baichuan._connect_if_needed.side_effect = TimeoutError()
+            udp.return_value.connection_open = True
+            udp.return_value.close = AsyncMock()
+            with self.assertRaises(camera.BatteryUnavailable):
+                async with camera.camera('camera3'):
+                    self.fail()
+            fake.baichuan.login.assert_not_called()
+            udp.return_value.close.assert_awaited_once()
+
+    async def test_wrong_device_logs_out(self):
+        with patch.object(camera, 'Host') as host, \
+                patch.object(camera, 'credentials', return_value=('sample', 'dummy')):
+            fake = host.return_value
+            fake.logout = AsyncMock()
+            fake.baichuan = AsyncMock()
+            fake.baichuan.get_info.return_value = {'type': 'other'}
+            with self.assertRaises(camera.WrongDevice):
+                async with camera.camera('camera1'):
+                    self.fail()
+            fake.logout.assert_awaited_once()
+            fake.baichuan.snapshot.assert_not_called()
+
+    async def test_bad_image_keeps_previous(self):
+        path = self.root / 'snapshot.jpg'
+        path.write_bytes(b"previous")
+        fake = AsyncMock()
+        fake.baichuan.snapshot.return_value = b"corrupt"
+        with self.assertRaises(ValueError):
+            await camera.snapshot(fake, self.root)
+        self.assertEqual(path.read_bytes(), b"previous")
+
+    async def test_recordings_newest_first_and_empty(self):
+        now = datetime.now(camera.JST)
+        fake = AsyncMock()
+        fake.baichuan.search_vod_files.return_value = [
+            SimpleNamespace(start_time=now - timedelta(minutes=m), end_time=now,
+                            duration=timedelta(minutes=m), size=100, file_name=str(m))
+            for m in (20, 10)]
+        result = await camera.recordings(fake, self.root)
+        self.assertEqual(result['count'], 2)
+        path = self.root / 'recordings.json'
+        self.assertEqual([row['file'] for row in json.loads(path.read_text())['clips']], ['10', '20'])
+        fake.baichuan.search_vod_files.return_value = []
+        await camera.recordings(fake, self.root)
+        self.assertEqual(json.loads(path.read_text())['clips'], [])
+
+    def test_playback_limited_to_exact_listed_clip(self):
+        folder = self.root / 'output' / 'camera2'
+        folder.mkdir(parents=True)
+        start = datetime(2026, 12, 15, 23, 59, 58, tzinfo=camera.JST)
+        end = start + timedelta(seconds=20)
+        row = {'start': start.isoformat(), 'end': end.isoformat(), 'file': '../ignored'}
+        (folder / 'recordings.json').write_text(json.dumps({'clips': [row]}))
+        a, b = int(start.timestamp()), int(end.timestamp())
+        self.assertEqual(camera.recording_range('camera2', a, b), (start, end))
+        for args in [('camera2', a, b + 10), ('camera2', b, a), ('unconfigured', a, b)]:
+            with self.assertRaises(camera.ClipUnavailable):
+                camera.recording_range(*args)
+
+    async def test_history_keeps_recent_index_and_uses_selected_jst_day(self):
+        folder = self.root / 'output' / 'camera3'
+        folder.mkdir(parents=True)
+        recent = folder / 'recordings.json'
+        recent.write_text('{"clips": []}')
+        start = datetime(2026, 12, 16, 0, 0, 0, tzinfo=camera.JST)
+        end = start + timedelta(seconds=20)
+        fake = AsyncMock()
+        fake.baichuan.search_vod_files.return_value = [
+            SimpleNamespace(start_time=moment, end_time=moment + timedelta(seconds=20),
+                            duration=timedelta(seconds=20), size=100, file_name='clip.mp4')
+            for moment in (start - timedelta(seconds=1), start, start + timedelta(days=1))]
+        result = await camera.recordings(fake, folder, day=start.date())
+        self.assertEqual(result['count'], 1)
+        fake.baichuan.search_vod_files.assert_awaited_once_with(0, start, start + timedelta(days=1, seconds=-1), 'main')
+        self.assertEqual(recent.read_text(), '{"clips": []}')
+        epochs = (int(start.timestamp()), int(end.timestamp()))
+        self.assertEqual(camera.recording_range('camera3', *epochs, start.date()), (start, end))
+        with self.assertRaises(camera.ClipUnavailable):
+            camera.recording_range('camera3', *epochs)
+
+    async def test_recording_calendar_reuses_cached_month_and_reports_failed_month(self):
+        folder = self.root / 'output' / 'camera3'
+        folder.mkdir(parents=True)
+        path = folder / 'recording-days.json'
+        path.write_text(json.dumps({'months': {'2026-10': ['2026-10-15']}}))
+        first = datetime(2026, 9, 1, tzinfo=camera.JST).date()
+        hit = datetime(2026, 11, 8, tzinfo=camera.JST).date()
+        fake = AsyncMock()
+        fake.baichuan.search_vod_days.side_effect = [[[hit]], []]
+        result = await camera.recording_calendar(fake, folder, first, 3)
+        self.assertEqual(result['unavailable'], ['2026-09'])
+        self.assertEqual(result['months'], {'2026-10': ['2026-10-15'], '2026-11': ['2026-11-08']})
+        self.assertEqual(json.loads(path.read_text())['months'], result['months'])
+        self.assertEqual([call.args[1].month for call in fake.baichuan.search_vod_days.await_args_list], [11, 9])
+
+
+if __name__ == '__main__':
+    unittest.main()

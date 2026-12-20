@@ -1,0 +1,105 @@
+<Window x:Class="ReolinkManager.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="clr-namespace:ReolinkManager"
+        Title="{ui:UiText 'カメラ情報と設定'}" Width="1000" Height="660" MinWidth="650" MinHeight="370"
+        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI, Yu Gothic UI"
+        Background="#F2F6F7" Foreground="{StaticResource Ink}" Loaded="Read">
+  <DockPanel Margin="20">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+        <Button Name="ScanButton" Click="Scan" Content="{ui:UiText '電波強度を確認'}" Margin="12,0,0,0" Visibility="Collapsed"/>
+        <Button Name="ReloadButton" Click="Read" Content="{ui:UiText '再取得'}" Margin="8,0,0,0"/>
+      </StackPanel>
+      <StackPanel>
+        <TextBlock Name="Heading" FontSize="20" FontWeight="SemiBold"/>
+        <TextBlock Name="Untested" Visibility="Collapsed" Foreground="#7A4B00" TextWrapping="Wrap"/>
+        <TextBlock Name="Status" Text="{ui:UiText '設定を取得しています…'}" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+      </StackPanel>
+    </DockPanel>
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+      <Label Content="{ui:UiText '項目を検索'}" Target="{Binding ElementName=SearchBox}" VerticalAlignment="Center"/>
+      <CheckBox Name="HideMinor" DockPanel.Dock="Right" IsChecked="True" Checked="ShowMinorRows" Unchecked="ShowMinorRows"
+                VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="14,0,0,0" Visibility="Collapsed"/>
+      <TextBox Name="SearchBox" TextChanged="FilterSettings" Padding="6,3" VerticalContentAlignment="Center"
+               AutomationProperties.Name="{ui:UiText '項目を検索'}"/>
+    </DockPanel>
+    <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+      <TextBlock Name="WifiStatus" Foreground="{StaticResource Ink}" TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed"/>
+      <TextBlock Foreground="{StaticResource Muted}" TextWrapping="Wrap"
+                 Text="{ui:UiText '変更可否は純正アプリなどからの変更可否です。この画面は読み取り専用です。— は機器の項目名が未確認、または集計・派生値です。'}"/>
+      <TextBlock Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,3,0,0"
+                 Text="{ui:UiText '［ひな形］は対応していない機能の初期値、［無効な値］は機器が返した意味のない数字です。（推定）は項目名などから推測した意味です。'}"/>
+    </StackPanel>
+    <DataGrid Name="SettingsTable" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
+              HeadersVisibility="Column" MinRowHeight="29" ColumnHeaderHeight="29" Background="White"
+              ScrollViewer.CanContentScroll="True" ScrollViewer.HorizontalScrollBarVisibility="Disabled" VirtualizingPanel.IsVirtualizingWhenGrouping="True" ScrollViewer.ScrollChanged="FitColumns"
+              AutomationProperties.Name="{ui:UiText 'カメラの設定値'}">
+      <DataGrid.GroupStyle>
+        <GroupStyle>
+          <!-- The standard template indents grouped rows. The rows then exceed the table width and shift while scrolling. -->
+          <GroupStyle.ContainerStyle>
+            <Style TargetType="GroupItem">
+              <Setter Property="Template">
+                <Setter.Value>
+                  <ControlTemplate TargetType="GroupItem">
+                    <StackPanel>
+                      <ContentPresenter x:Name="PART_Header"/>
+                      <ItemsPresenter x:Name="ItemsPresenter"/>
+                    </StackPanel>
+                  </ControlTemplate>
+                </Setter.Value>
+              </Setter>
+            </Style>
+          </GroupStyle.ContainerStyle>
+          <GroupStyle.HeaderTemplate>
+            <DataTemplate>
+              <Border Background="#E9F1F3" Padding="8,5">
+                <TextBlock Text="{Binding Name}" FontWeight="SemiBold"/>
+              </Border>
+            </DataTemplate>
+          </GroupStyle.HeaderTemplate>
+        </GroupStyle>
+      </DataGrid.GroupStyle>
+      <DataGrid.Columns>
+        <DataGridTextColumn Header="{ui:UiText '元の項目名'}" Binding="{Binding Original}" Width="2.4*" CanUserSort="False">
+          <DataGridTextColumn.ElementStyle>
+            <Style TargetType="TextBlock">
+              <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+              <Setter Property="VerticalAlignment" Value="Center"/>
+              <Setter Property="Margin" Value="4,3"/>
+              <Setter Property="ToolTip" Value="{Binding Original}"/>
+            </Style>
+          </DataGridTextColumn.ElementStyle>
+        </DataGridTextColumn>
+        <DataGridTextColumn Header="{ui:UiText '項目名の意味'}" Binding="{Binding Label}" Width="2.3*" CanUserSort="False">
+          <DataGridTextColumn.ElementStyle>
+            <Style TargetType="TextBlock">
+              <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+              <Setter Property="VerticalAlignment" Value="Center"/>
+              <Setter Property="Margin" Value="4,3"/>
+              <Setter Property="ToolTip" Value="{Binding Label}"/>
+            </Style>
+          </DataGridTextColumn.ElementStyle>
+        </DataGridTextColumn>
+        <DataGridTextColumn Header="{ui:UiText '現在の設定値'}" Binding="{Binding Value}" Width="2.5*" CanUserSort="False">
+          <DataGridTextColumn.ElementStyle>
+            <Style TargetType="TextBlock">
+              <Setter Property="TextWrapping" Value="Wrap"/>
+              <Setter Property="VerticalAlignment" Value="Center"/>
+              <Setter Property="Margin" Value="4,3"/>
+            </Style>
+          </DataGridTextColumn.ElementStyle>
+        </DataGridTextColumn>
+        <DataGridTextColumn Header="{ui:UiText 'ユーザーの変更可否'}" Binding="{Binding Editable}" Width="1.2*" MinWidth="120" CanUserSort="False">
+          <DataGridTextColumn.ElementStyle>
+            <Style TargetType="TextBlock">
+              <Setter Property="VerticalAlignment" Value="Center"/>
+              <Setter Property="Margin" Value="4,3"/>
+            </Style>
+          </DataGridTextColumn.ElementStyle>
+        </DataGridTextColumn>
+      </DataGrid.Columns>
+    </DataGrid>
+  </DockPanel>
+</Window>

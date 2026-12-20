@@ -1,0 +1,85 @@
+# Reolink Manager
+
+[日本語](README.md)
+
+Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on the local network. It displays snapshots, live video, SD card recordings, and camera settings. The project is independent of Reolink.
+
+## Install and configure
+
+1. Install the Windows .NET 10 SDK, Python 3.14, and 64-bit VLC. Extract an FFmpeg build containing `ffmpeg.exe` and `ffprobe.exe` to an `ffmpeg-*/bin` directory under the project root.
+2. Clone the source repository. From the project root, create the Python environment and build the viewer. The build creates the `app` directory.
+
+   ```powershell
+   py -3.14 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   dotnet publish .\Viewer\ReolinkManager.csproj -c Release -o .\app
+   New-Item -ItemType Directory -Force .local
+   ```
+
+3. Save a UTF-8 file at `.local/cameras.json`. List any number of cameras in any order. The viewer shows them in the same order. The IP addresses and names below are examples.
+
+   ```json
+   {
+     "cameras": {
+       "camera1": { "ip": "192.0.2.10", "name": "Camera 1", "model": "RLC-810WA", "label": "Camera 1" },
+       "camera2": { "ip": "192.0.2.11", "name": "Camera 2", "model": "Argus 3 Ultra", "label": "Camera 2" }
+     },
+     "battery_wifi_ssid": "Example Wi-Fi"
+   }
+   ```
+
+   | Field | Meaning |
+   |---|---|
+   | `camera1` and so on | A unique key for each camera. Use up to 32 letters, digits, `-`, or `_`. The key also names the local data folder |
+   | `ip` | Required. The camera's LAN address, as shown in the official app |
+   | `model` | The model name. If present, it must match the connected device. Omit it for untested models |
+   | `name` | The name stored on the camera. If present, it must match the connected device. Optional |
+   | `label` | The name shown in the viewer. Without it, the viewer shows a number such as Camera 1 |
+   | `battery` | Set to `true` for a battery-powered camera of an untested model |
+   | `battery_wifi_ssid` | The network name used by the Wi-Fi signal check. Without it, the check uses the network that the camera is connected to |
+
+4. Save the camera login in `.local/credentials.json`. The top-level login applies to all cameras. A camera with its own entry uses only that entry.
+
+   ```json
+   {
+     "username": "shared user name",
+     "password": "shared password",
+     "cameras": {
+       "camera2": { "username": "camera2 user name", "password": "camera2 password" }
+     }
+   }
+   ```
+
+5. For each battery-powered camera, save the UID on its own line in a file named after the camera's key, such as `.local/camera2.uid`. If a Windows Firewall rule is required, allow inbound UDP port 48217 to the virtual environment's Python executable on the private profile, scoped to the camera's IP address. Further battery cameras use ports 48218, 48219, and so on, in the listed order. Other cameras connect over TCP port 9000. All of these files are local and unencrypted.
+
+6. Launch in English.
+
+   ```powershell
+   .\app\ReolinkManager.exe --lang en
+   ```
+
+   Use `--lang ja` or omit the language argument for Japanese. Dates and recording-day searches use Japan Standard Time (UTC+09:00) in both languages.
+
+## Supported models
+
+**RLC-810WA** and **Argus 3 Ultra** are tested.
+
+Other models can be configured, but they are untested. The viewer labels them "Untested". Some functions, or the connection itself, may not work.
+
+## Use
+
+- **Refresh** retrieves the latest snapshot, device information, and the last 24 hours of SD recordings. Group actions skip the battery camera by default. Use **Include battery camera** to include it. Its live view stops after three minutes.
+- **Find recording dates** lists dates with recordings over the latest 12 months. Use **Find older dates** to go back in 12-month blocks. Select a recording to play it. The player starts at 4K when available and tries standard quality if needed.
+- **Settings** displays the original field, the field meaning, the current value, and whether a user can change it through the official app or another supported interface. Search by field name, meaning, or value. The viewer also explains fields that the official app does not describe, based on public projects and values from real cameras. "Inferred" marks a guessed meaning, "[Template]" marks default values for functions the camera lacks, and "[Invalid]" marks meaningless numbers. These fields and the unknown ones are hidden at first. Clear the check box beside the search box to show them. A dash marks a derived value or a field whose original name is unverified.
+- The settings window also shows information that the official app does not, such as the CPU load, connected users, automatic restart time, resolution choices, and the share of the picture covered by each detection area. The available items depend on the model.
+- **Check Wi-Fi signal** in the settings window of a battery camera reads the connected signal and nearby signals with the same network name. The camera card shows the connected signal. If it is unavailable, the card shows the nearby range, labeled "nearby".
+
+## Local data
+
+Keep `.local/`, `output/`, credentials, UIDs, and private screenshots out of the repository. The viewer writes cached snapshots and recording indexes under `output/`. Playback files are temporary and stored under `.local/playback/`. This viewer does not change camera settings or record continuously.
+
+Run the local tests with `.\.venv\Scripts\python.exe -m unittest -v test_camera`. The tests do not require cameras or their configuration.
+
+## License
+
+The original project code is available under the [MIT License](LICENSE). Third-party dependencies and tools retain their own licenses. Camera communication uses [reolink_aio](https://github.com/starkillerOG/reolink_aio). [Neolink](https://github.com/thirtythreeforty/neolink) was consulted as a protocol reference during development.

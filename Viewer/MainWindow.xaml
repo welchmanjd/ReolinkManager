@@ -1,0 +1,134 @@
+<Window x:Class="ReolinkManager.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="clr-namespace:ReolinkManager" xmlns:local="clr-namespace:ReolinkManager"
+    Title="Reolink Manager" Width="1260" Height="820" MinWidth="925" MinHeight="680"
+    WindowStartupLocation="CenterScreen" FontFamily="Segoe UI, Yu Gothic UI, Meiryo UI"
+    FontSize="14" Background="#F2F6F7" Foreground="{StaticResource Ink}"
+    TextOptions.TextFormattingMode="Display" UseLayoutRounding="True" Closing="OnClosing">
+  <Grid Background="#F2F6F7">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="76"/>
+      <RowDefinition Name="CameraRow" Height="1.28*" MaxHeight="520"/>
+      <RowDefinition Height="*" MinHeight="178"/>
+      <RowDefinition Height="34"/>
+    </Grid.RowDefinitions>
+    <Border Background="#102C39" Padding="23,0">
+      <DockPanel LastChildFill="False">
+        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+          <Border Width="36" Height="36" Background="#3FD4B7" CornerRadius="10" Margin="0,0,13,0">
+            <Path Stroke="#102C39" StrokeThickness="2" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"
+                  Data="M1 2 L14 2 L14 14 L1 14 Z M14 6 L21 2 L21 14 L14 10 Z"/>
+          </Border>
+          <TextBlock Foreground="White" FontSize="22" FontWeight="SemiBold" Text="Reolink Manager" VerticalAlignment="Center"/>
+          <TextBlock Foreground="#A7C3CE" Text="{ui:UiText '読み取り専用'}" Margin="20,0,0,0" FontSize="12" VerticalAlignment="Center"/>
+        </StackPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+          <CheckBox x:Name="IncludeBattery" Content="{ui:UiText '電池式カメラも含める'}" VerticalAlignment="Center" Foreground="White"
+                    VerticalContentAlignment="Center" Margin="0,0,18,0" Click="OnSelection"
+                    ToolTip="{ui:UiText '通常は電池式以外のカメラを操作します。電池式カメラは電池節約のためライブを3分で停止します。'}"/>
+          <Button Name="Refresh" Click="OnRefresh" Background="#294958" Foreground="White" Content="{ui:UiText '2台を更新'}" Margin="0,0,12,0"/>
+          <Button Name="Live" Click="OnLive" Background="#49DBBB" Width="148" Content="{ui:UiText '▶　2台ライブ'}"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <ScrollViewer Name="CameraScroll" Grid.Row="1" Margin="12,10,12,8" VerticalScrollBarVisibility="Auto" SizeChanged="ArrangeCameras" Focusable="False">
+      <UniformGrid Name="CameraGrid"/>
+    </ScrollViewer>
+    <TextBlock Name="NoCameras" Grid.Row="1" Visibility="Collapsed" Margin="40" FontSize="15" TextWrapping="Wrap" TextAlignment="Center"
+               HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{StaticResource Muted}"
+               Text="{ui:UiText 'カメラが設定されていません。READMEの手順で .local/cameras.json を作り、アプリを起動し直してください。'}"/>
+    <Border Grid.Row="2" Margin="18,0" Style="{StaticResource Card}" Padding="16,4,16,10">
+      <Grid>
+        <Grid.RowDefinitions><RowDefinition Height="Auto" MinHeight="45"/><RowDefinition Height="42"/><RowDefinition Height="42"/><RowDefinition/></Grid.RowDefinitions>
+        <DockPanel>
+          <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+            <TextBlock Text="{ui:UiText 'SDカードの録画'}" FontSize="17" FontWeight="Bold"/>
+            <TextBlock Name="RecordingPeriod" Text="{ui:UiText '直近24時間'}" Margin="16,0,10,0" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
+            <TextBlock Name="Count" FontWeight="Bold" Foreground="{StaticResource Accent}" VerticalAlignment="Center"/>
+          </StackPanel>
+          <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="20,0,0,0" Focusable="False">
+            <StackPanel Name="Filters" Orientation="Horizontal">
+              <Button x:Name="AllFilter" Content="{ui:UiText 'すべて'}" Padding="14,5" Click="Filter"/>
+            </StackPanel>
+          </ScrollViewer>
+        </DockPanel>
+        <DockPanel Grid.Row="1" Margin="0,0,0,8">
+          <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+            <Label Content="{ui:UiText '録画のある日'}" Target="{Binding ElementName=AvailableDays}" VerticalAlignment="Center"/>
+            <ComboBox Name="AvailableDays" Width="166" DisplayMemberPath="Label" VerticalAlignment="Center"
+                      SelectionChanged="AvailableDayChanged" AutomationProperties.Name="{ui:UiText '録画のある日'}"/>
+            <Button Name="CalendarButton" Content="{ui:UiText '録画日を取得'}" Click="LoadCalendar" Padding="10,5" Margin="8,0,0,0"/>
+            <Button Name="OlderCalendarButton" Content="{ui:UiText 'さらに前を探す'}" Click="LoadOlderCalendar" Padding="10,5" Margin="6,0,12,0"/>
+          </StackPanel>
+          <TextBlock Name="CalendarStatus" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                     ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+        </DockPanel>
+        <DockPanel Grid.Row="2" Margin="0,0,0,8">
+          <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+            <Button Name="RecentButton" Content="{ui:UiText '最新24時間'}" Click="ShowRecent" Padding="11,5" Margin="0,0,12,0"/>
+            <Label Content="{ui:UiText '録画日'}" Target="{Binding ElementName=RecordingDate}" VerticalAlignment="Center"/>
+            <DatePicker Name="RecordingDate" Width="132" VerticalAlignment="Center" SelectedDateChanged="RecordingDateChanged"/>
+            <Button Name="SearchButton" Content="{ui:UiText 'この日を検索'}" Click="SearchDate" Padding="11,5" Margin="8,0,12,0"/>
+          </StackPanel>
+          <TextBlock Name="HistoryStatus" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                     ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+        </DockPanel>
+        <DataGrid Name="Table" Grid.Row="3" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" CanUserReorderColumns="False" PreviewKeyDown="RecordingKey"
+                  BorderThickness="0" HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E9EFF1"
+                  RowHeight="32" ColumnHeaderHeight="30" Background="White" Foreground="{StaticResource Ink}" FontSize="13" SelectionMode="Single">
+          <DataGrid.RowStyle>
+            <Style TargetType="DataGridRow">
+              <Setter Property="Cursor" Value="Hand"/>
+              <EventSetter Event="PreviewMouseLeftButtonUp" Handler="RecordingClick" HandledEventsToo="True"/>
+            </Style>
+          </DataGrid.RowStyle>
+          <DataGrid.Resources>
+            <Style TargetType="DataGridColumnHeader">
+              <Setter Property="Background" Value="#F0F5F6"/>
+              <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+              <Setter Property="Padding" Value="10,0"/>
+              <Setter Property="FontSize" Value="12"/>
+              <Setter Property="FontWeight" Value="SemiBold"/>
+            </Style>
+            <Style TargetType="DataGridCell">
+              <Setter Property="BorderThickness" Value="0"/>
+              <Setter Property="Padding" Value="10,0"/>
+              <Setter Property="Template">
+                <Setter.Value><ControlTemplate TargetType="DataGridCell">
+                  <Border Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}"><ContentPresenter VerticalAlignment="Center"/></Border>
+                </ControlTemplate></Setter.Value>
+              </Setter>
+            </Style>
+          </DataGrid.Resources>
+          <DataGrid.Columns>
+            <DataGridTemplateColumn Header="{ui:UiText '再生'}" Width="52">
+              <DataGridTemplateColumn.CellTemplate>
+                <DataTemplate><TextBlock Text="▶" HorizontalAlignment="Center" ToolTip="{ui:UiText '録画を再生'}"/></DataTemplate>
+              </DataGridTemplateColumn.CellTemplate>
+            </DataGridTemplateColumn>
+            <DataGridTextColumn Header="{ui:UiText 'カメラ'}" Binding="{Binding Location}" Width="94"/>
+            <DataGridTextColumn Header="{ui:UiText '録画開始'}" Binding="{Binding Start, StringFormat=MM/dd  HH:mm:ss}" Width="150"/>
+            <DataGridTextColumn Header="{ui:UiText '録画終了'}" Binding="{Binding End, StringFormat=HH:mm:ss}" Width="103"/>
+            <DataGridTextColumn Header="{ui:UiText '長さ'}" Binding="{Binding Length}" SortMemberPath="Seconds" Width="87"/>
+            <DataGridTextColumn Header="{ui:UiText 'サイズ'}" Binding="{Binding Size}" SortMemberPath="Bytes" Width="104"/>
+            <DataGridTextColumn Header="{ui:UiText 'ファイル名'}" Binding="{Binding File}" Width="*">
+              <DataGridTextColumn.ElementStyle>
+                <Style TargetType="TextBlock">
+                  <Setter Property="ToolTip" Value="{Binding File}"/>
+                  <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                </Style>
+              </DataGridTextColumn.ElementStyle>
+            </DataGridTextColumn>
+          </DataGrid.Columns>
+        </DataGrid>
+        <TextBlock Name="Empty" Text="{ui:UiText '録画一覧がありません。上の更新ボタンで取得できます。'}" Grid.Row="3" Foreground="{StaticResource Muted}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Grid>
+    </Border>
+    <DockPanel Grid.Row="3" Margin="24,0">
+      <TextBlock Name="BatteryNote" DockPanel.Dock="Right" Margin="20,0,0,0" VerticalAlignment="Center" Text="{ui:UiText '電池式カメラのライブは3分で自動停止'}" FontSize="12" Foreground="{StaticResource Muted}"/>
+      <TextBlock Name="Status" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="12" TextTrimming="CharacterEllipsis"
+                 ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+    </DockPanel>
+  </Grid>
+</Window>

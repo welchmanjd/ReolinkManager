@@ -1,0 +1,448 @@
+using System.Diagnostics;
+using LibVLCSharp.Shared;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Player = LibVLCSharp.Shared.MediaPlayer;
+
+namespace ReolinkManager;
+
+public partial class PlayerWindow : Window
+{
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(200) };
+    private LibVLC? _engine;
+    private Player? _player;
+    private Clip _clip = null!;
+    private CameraPanel _camera = null!;
+    private CancellationTokenSource? _request;
+    private string? _file;
+    private bool _main, _muted, _settingTime, _ended, _closed;
+    private float _rate = 1f;
+    private long _resume;
+    private long? _videoStarting;
+    private bool _allowFallback, _autoSwitched;
+    internal Task Finished { get; private set; } = Task.CompletedTask;
+
+    public PlayerWindow()
+    {
+        InitializeComponent();
+        ShowPlaybackChoices();
+        _timer.Tick += Tick;
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            _request?.Cancel();
+            ReleaseClip();
+            _engine?.Dispose();
+        };
+    }
+
+    internal void OpenClip(CameraPanel camera, Clip clip)
+    {
+        _camera = camera;
+        _clip = clip;
+        Heading.Text = Title = Ui.F($"{clip.Location}　SDカード録画");
+        Stamp.Text = $"{clip.Start:yyyy/MM/dd  HH:mm:ss}  –  {clip.End:HH:mm:ss}";
+        LoadClip(true, 0, allowFallback: true);
+    }
+
+    private void ReleaseClip()
+    {
+        _timer.Stop();
+        _videoStarting = null;
+        if (_player != null)
+        {
+            _player.Stop();
+            Screen.MediaPlayer = null;
+            _player.Dispose();
+            _player = null;
+        }
+        if (_file != null) RemoveTemp(_file);
+        _file = null;
+    }
+
+    private static void RemoveTemp(string file)
+    {
+        try { File.Delete(file); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private void LoadClip(bool main, long resume, bool allowFallback = false, bool autoSwitched = false)
+    {
+        _request?.Cancel();
+        ReleaseClip();
+        _main = main;
+        _allowFallback = allowFallback;
+        _autoSwitched = autoSwitched;
+        _resume = resume;
+        _ended = false;
+        Screen.Visibility = Visibility.Hidden;
+        Message.Visibility = Loading.Visibility = Visibility.Visible;
+        Retry.Visibility = Visibility.Collapsed;
+        Loading.IsIndeterminate = true;
+        Notice.Text = LoadingText();
+        Controls.IsEnabled = Seek.IsEnabled = Sound.IsEnabled = Speed.IsEnabled = false;
+        Sound.Visibility = Visibility.Visible;
+        NoSound.Visibility = Visibility.Collapsed;
+        Sub.Background = main ? Brushes.WhiteSmoke : Brushes.Turquoise;
+        Main.Background = main ? Brushes.Turquoise : Brushes.WhiteSmoke;
+        Status.Text = main ? Ui.T("高画質 4K") : Ui.T("標準画質");
+        Pause.Content = Ui.T("一時停止");
+        SetTime(resume, _clip.Seconds * 1000);
+        _request = new CancellationTokenSource();
+        Finished = FetchAsync(Finished, _request, _camera, _clip, main);
+    }
+
+    private string LoadingText(int? percent = null)
+    {
+        string status = _autoSwitched ? Ui.T("標準画質に切り替えて読み込んでいます…") : Ui.T("SDカードから録画を読み込んでいます…");
+        return percent is int value ? $"{status}　{value}%" : status;
+    }
+
+    private async Task FetchAsync(Task previous, CancellationTokenSource request, CameraPanel camera, Clip clip, bool main)
+    {
+        var token = request.Token;
+        try
+        {
+            // Finish assigning the current task before a failure can queue its replacement.
+            await Task.Yield();
+            await previous;
+            token.ThrowIfCancellationRequested();
+            if (_engine == null)
+            {
+                Core.Initialize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "VideoLAN", "VLC"));
+                _engine = new LibVLC("--no-video-title-show", "--no-sub-autodetect-file", "--no-metadata-network-access", "--quiet");
+            }
+            var file = await camera.Download(clip, main, pct =>
+            {
+                if (token.IsCancellationRequested) return;
+                Loading.IsIndeterminate = false;
+                Loading.Value = pct;
+                Notice.Text = LoadingText(pct);
+            }, token);
+            if (token.IsCancellationRequested) { RemoveTemp(file); return; }
+            _file = file;
+            _player = new Player(_engine);
+            using var media = new Media(_engine, file, FromType.FromPath);
+            _player.EnableKeyInput = false;
+            _player.EnableMouseInput = false;
+            Message.Visibility = Visibility.Collapsed;
+            Screen.Visibility = Visibility.Visible;
+            Screen.MediaPlayer = _player;
+            if (!_player.Play(media))
+            {
+                PlaybackFailed(Ui.T("動画を開けませんでした。"));
+                return;
+            }
+            _videoStarting = Stopwatch.GetTimestamp();
+            _player.Mute = _muted;
+            _timer.Start();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (PlaybackDownloadException e) when (!token.IsCancellationRequested)
+        {
+            if (e.CanTryOtherQuality) PlaybackFailed(e.Message);
+            else Error(e.Message);
+        }
+        catch (Exception e)
+        {
+            if (!token.IsCancellationRequested)
+                Error(e is InvalidDataException ? e.Message :
+                    _engine == null ? Ui.T("VLCの読み込みに失敗しました。64ビット版のVLCを確認してください。") :
+                    Ui.T("録画を読み込めませんでした。接続と録画一覧を確認してください。"));
+        }
+        finally
+        {
+            if (_request == request) _request = null;
+            request.Dispose();
+        }
+    }
+
+    private void PlaybackFailed(string message)
+    {
+        if (_allowFallback && _main)
+        {
+            LoadClip(false, (long)Seek.Value, autoSwitched: true);
+            return;
+        }
+        Error(_autoSwitched ? Ui.T("標準画質と高画質4Kの両方で再生できませんでした。一覧やカメラの接続を確認してください。") : message);
+    }
+
+    private void Error(string text)
+    {
+        ReleaseClip();
+        Screen.Visibility = Loading.Visibility = Visibility.Hidden;
+        Message.Visibility = Retry.Visibility = Visibility.Visible;
+        Notice.Text = text;
+        Controls.IsEnabled = Seek.IsEnabled = Sound.IsEnabled = Speed.IsEnabled = false;
+    }
+
+    private void Tick(object? sender, EventArgs e)
+    {
+        if (_player == null || _closed) return;
+        var state = _player.State;
+        if (state == VLCState.Error)
+        {
+            PlaybackFailed(Ui.T("動画を再生できません。別の画質もお試しください。"));
+            return;
+        }
+        if (_videoStarting is long started)
+        {
+            if (_player.VoutCount > 0) _videoStarting = null;
+            else if (state == VLCState.Ended || Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(12))
+            {
+                PlaybackFailed(Ui.T("映像を表示できませんでした。"));
+                return;
+            }
+        }
+        if (state == VLCState.Ended)
+        {
+            _ended = true;
+            Pause.Content = Ui.T("再生");
+            SetTime((long)Seek.Maximum, (long)Seek.Maximum);
+            _timer.Stop();
+            return;
+        }
+        if (_player.Length <= 0 || state is not (VLCState.Playing or VLCState.Paused)) return;
+        if (!Controls.IsEnabled)
+        {
+            Controls.IsEnabled = Seek.IsEnabled = Speed.IsEnabled = true;
+            if (_player.SetRate(_rate) != 0) _rate = 1f;
+            ShowPlaybackChoices();
+            _player.Mute = _muted;
+            if (_resume > 0) _player.Time = Math.Min(_resume, _player.Length - 1);
+            _resume = 0;
+        }
+        if (!Sound.IsEnabled)
+        {
+            bool hasAudio = _player.AudioTrackDescription.Any(track => track.Id >= 0);
+            Sound.IsEnabled = hasAudio;
+            Sound.Visibility = hasAudio ? Visibility.Visible : Visibility.Collapsed;
+            NoSound.Visibility = hasAudio ? Visibility.Collapsed : Visibility.Visible;
+        }
+        Pause.Content = state == VLCState.Playing ? Ui.T("一時停止") : Ui.T("再生");
+        if (!Seek.IsMouseCaptureWithin) SetTime(_player.Time, _player.Length);
+    }
+
+    private static string Clock(long ms) => TimeSpan.FromMilliseconds(Math.Max(0, ms)).ToString(@"mm\:ss");
+
+    private void SetTime(long ms, long length)
+    {
+        _settingTime = true;
+        Seek.Maximum = Math.Max(1, length);
+        Seek.Value = ms;
+        _settingTime = false;
+        Position.Text = Clock(ms);
+        Length.Text = Clock(length);
+    }
+
+    private void Jump(long ms)
+    {
+        if (_player == null || !Controls.IsEnabled) return;
+        ms = Math.Clamp(ms, 0, (long)Seek.Maximum - 1);
+        if (_ended)
+        {
+            _ended = false;
+            _player.Stop();
+            _player.Play();
+            _resume = ms;
+            Controls.IsEnabled = Speed.IsEnabled = Sound.IsEnabled = false;
+            _timer.Start();
+        }
+        else _player.Time = ms;
+        Position.Text = Clock(ms);
+    }
+
+    private void SeekChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!_settingTime) Jump((long)e.NewValue);
+    }
+
+    private void Toggle(object sender, RoutedEventArgs e)
+    {
+        if (_player == null || !Controls.IsEnabled) return;
+        if (_ended) Jump(0);
+        else _player.SetPause(_player.IsPlaying);
+    }
+
+    private void Skip(object sender, RoutedEventArgs e) =>
+        Jump((long)Seek.Value + int.Parse((string)((FrameworkElement)sender).Tag));
+
+    private void ChangeSound(object sender, RoutedEventArgs e)
+    {
+        if (_player == null || !Sound.IsEnabled) return;
+        _muted = sender == SoundOff;
+        _player.Mute = _muted;
+        ShowPlaybackChoices();
+    }
+
+    private void ChangeSpeed(object sender, RoutedEventArgs e)
+    {
+        if (_player == null || !Speed.IsEnabled) return;
+        float rate = sender == DoubleSpeed ? 2f : 1f;
+        if (_ended || _player.SetRate(rate) == 0)
+        {
+            _rate = rate;
+            ShowPlaybackChoices();
+        }
+    }
+
+    private void ShowPlaybackChoices()
+    {
+        ShowChoice(NormalSpeed, "1×", _rate == 1f);
+        ShowChoice(DoubleSpeed, "2×", _rate == 2f);
+        ShowChoice(SoundOff, Ui.T("消音"), _muted);
+        ShowChoice(SoundOn, Ui.T("音あり"), !_muted);
+    }
+
+    private static void ShowChoice(Button button, string label, bool selected)
+    {
+        button.Content = selected ? $"✓ {label}" : label;
+        button.Background = selected ? Brushes.Turquoise : Brushes.WhiteSmoke;
+    }
+
+    private void ChangeQuality(object sender, RoutedEventArgs e)
+    {
+        if ((sender == Main) != _main) LoadClip(!_main, _ended ? 0 : (long)Seek.Value);
+    }
+
+    private void TryAgain(object sender, RoutedEventArgs e)
+    {
+        if (_autoSwitched) LoadClip(true, 0, allowFallback: true);
+        else LoadClip(_main, 0, _allowFallback);
+    }
+
+    private void KeysPressed(object sender, KeyEventArgs e)
+    {
+        switch (e.Key)
+        {
+            case Key.Escape: Close(); break;
+            case Key.Space: Toggle(sender, e); break;
+            case Key.Left: Jump((long)Seek.Value - 5000); break;
+            case Key.Right: Jump((long)Seek.Value + 5000); break;
+            default: return;
+        }
+        e.Handled = true;
+    }
+
+    internal static async Task<int> VerifyAsync(MainWindow owner, DateOnly? historyDay = null, DateTime? priorityStart = null)
+    {
+        string report = priorityStart != null ? "quality-check.txt" : historyDay != null ? "history-check.txt" : "player-check.txt";
+        var path = Path.Combine(CameraService.Root, ".local", report);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var log = new StreamWriter(path) { AutoFlush = true };
+        static void Offscreen(Window window)
+        {
+            window.ShowInTaskbar = window.ShowActivated = false;
+            window.WindowStartupLocation = WindowStartupLocation.Manual;
+            window.Left = window.Top = -24000;
+        }
+        Offscreen(owner);
+        owner.Show();
+        var p = owner.GetPlayer();
+        Offscreen(p);
+        var files = new List<string>();
+        try
+        {
+            if (!Equals(p.SoundOn.Content, Ui.T("✓ 音あり"))) throw new InvalidOperationException("Default audio is not on");
+            p._muted = true;
+            p.ShowPlaybackChoices();
+            var history = historyDay is DateOnly day ? await owner.VerifyHistoryAsync(day, priorityStart != null) : null;
+            if (history != null) log.WriteLine($"{historyDay:yyyy-MM-dd}: {history.Length} historical entries");
+            foreach (var camera in history == null ? owner.Cameras : [owner.VerificationCamera(battery: priorityStart == null)])
+            {
+                var clip = (history ?? camera.Clips).FirstOrDefault(c => priorityStart is DateTime start
+                    ? c.Start.ToOffset(TimeSpan.FromHours(9)).DateTime == start : c.Seconds >= 8 && c.Seconds <= 35);
+                if (clip == null)
+                {
+                    log.WriteLine($"{camera.Key} skipped, no short recording in the current index");
+                    continue;
+                }
+                owner.Table.ScrollIntoView(clip);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                owner.Table.UpdateLayout();
+                if (owner.Table.ItemContainerGenerator.ContainerFromItem(clip) is not System.Windows.Controls.DataGridRow row)
+                    throw new InvalidOperationException("Row unavailable");
+                row.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                    { RoutedEvent = PreviewMouseLeftButtonUpEvent });
+                if (!p.IsVisible || p._clip != clip || !p._main || !p._allowFallback)
+                    throw new InvalidOperationException("Row click did not request 4K first");
+                log.WriteLine($"{camera.Key} row click requested 4K first");
+                await VerifyCurrent();
+                if (priorityStart != null)
+                {
+                    if (!p._main || p._autoSwitched) throw new InvalidOperationException("The clip did not play directly in 4K");
+                    log.WriteLine("4K displayed directly without a manual switch");
+                }
+                if (camera == owner.Cameras[0])
+                {
+                    if (p._main) p.ChangeQuality(p.Sub, new RoutedEventArgs());
+                    await VerifyCurrent();
+                    if (p._main) throw new InvalidOperationException("Manual standard selection did not persist");
+
+                    p.OpenClip(camera, clip);
+                    // Inject a playback failure while the 4K request is queued.
+                    p.PlaybackFailed("Test: simulated 4K failure");
+                    await VerifyCurrent();
+                    if (p._main || !p._autoSwitched || p._allowFallback)
+                        throw new InvalidOperationException("4K failure did not switch to standard once");
+                    log.WriteLine("Simulated 4K failure: standard displayed, no further auto-switch armed");
+                }
+                async Task VerifyCurrent()
+                {
+                    Task pending;
+                    do
+                    {
+                        pending = p.Finished;
+                        await pending;
+                    } while (p.Finished != pending);
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(14));
+                    while (p._request != null || p._player != null &&
+                        (!p.Controls.IsEnabled || p._player.Time < 300 || p._player.VoutCount == 0))
+                        await Task.Delay(100, timeout.Token);
+                    if (p._player == null || p._file == null) throw new InvalidDataException();
+                    files.Add(p._file);
+                    p.Toggle(p.Pause, new RoutedEventArgs());
+                    while (p._player.State != VLCState.Paused) await Task.Delay(60, timeout.Token);
+                    if (p.Sound.IsEnabled)
+                    {
+                        p.ChangeSound(p.SoundOn, new RoutedEventArgs());
+                        p.ChangeSound(p.SoundOff, new RoutedEventArgs());
+                        log.WriteLine($"{camera.Key} audio track detected");
+                    }
+                    p.Seek.Value = 3000;
+                    p.Toggle(p.Pause, new RoutedEventArgs());
+                    while (!p._player.IsPlaying || p._player.Time < 3200) await Task.Delay(80, timeout.Token);
+                    log.WriteLine($"{camera.Key} main={p._main}, length={p._player.Length}ms, pause/seek/resume OK");
+                    if (camera == owner.Cameras[0] && !p._main)
+                    {
+                        p.ChangeSpeed(p.DoubleSpeed, new RoutedEventArgs());
+                        if (p._player.Rate != 2f) throw new InvalidDataException("2× rejected");
+                        long start = p._player.Time;
+                        await Task.Delay(1600, timeout.Token);
+                        if (p._player.Time - start < 2300) throw new InvalidDataException("2× playback too slow");
+                        p.ChangeSpeed(p.NormalSpeed, new RoutedEventArgs());
+                        if (p._player.Rate != 1f) throw new InvalidDataException("1× rejected");
+                        log.WriteLine("2× playback and return to 1× OK");
+                    }
+                }
+            }
+            p.Close();
+            await p.Finished;
+            if (files.Count == 0) throw new InvalidDataException("No recordings tested");
+            if (files.Any(File.Exists)) throw new IOException();
+            log.WriteLine("Temporary files removed");
+            return 0;
+        }
+        catch (Exception e)
+        {
+            log.WriteLine($"{e.GetType().Name}: {e.Message} {p._player?.State} {p._player?.Time} {p.Notice.Text}");
+            if (!p._closed) p.Close();
+            return 1;
+        }
+    }
+}

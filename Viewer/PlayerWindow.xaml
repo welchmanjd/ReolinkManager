@@ -1,0 +1,63 @@
+<Window x:Class="ReolinkManager.PlayerWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="clr-namespace:ReolinkManager"
+        xmlns:v="clr-namespace:LibVLCSharp.WPF;assembly=LibVLCSharp.WPF"
+        Title="{ui:UiText '録画の再生'}" Width="904" Height="655" MinWidth="650" MinHeight="430"
+        WindowStartupLocation="CenterOwner" Background="#0B1820" Foreground="White"
+        FontFamily="Segoe UI, Yu Gothic UI" UseLayoutRounding="True" PreviewKeyDown="KeysPressed">
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="68"/><RowDefinition/><RowDefinition Height="94"/>
+    </Grid.RowDefinitions>
+    <Border Background="#102C39" Padding="18,0">
+      <DockPanel LastChildFill="False">
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold"/>
+          <TextBlock x:Name="Stamp" Foreground="#BAD2DB" FontSize="13" Margin="0,3,0,0"/>
+        </StackPanel>
+        <StackPanel DockPanel.Dock="Right" VerticalAlignment="Center" Orientation="Horizontal">
+          <Button Name="Sub" Content="{ui:UiText '標準'}" Click="ChangeQuality" Margin="0,0,6,0"/>
+          <Button Name="Main" Content="{ui:UiText '高画質 4K'}" Click="ChangeQuality"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <Grid Grid.Row="1" Background="#071015">
+      <v:VideoView Name="Screen" Visibility="Hidden"/>
+      <StackPanel Name="Message" VerticalAlignment="Center" HorizontalAlignment="Center">
+        <TextBlock Name="Notice" HorizontalAlignment="Center" FontSize="15" TextWrapping="Wrap" MaxWidth="560"/>
+        <ProgressBar Name="Loading" Width="275" Height="4" Foreground="#49DBBB" Background="#2A424E" BorderThickness="0" Margin="0,18,0,0"/>
+        <Button Name="Retry" Content="{ui:UiText 'もう一度試す'}" Margin="0,18,0,0" HorizontalAlignment="Center" Click="TryAgain" Visibility="Collapsed"/>
+      </StackPanel>
+    </Grid>
+    <Border Grid.Row="2" Background="#102C39" Padding="18,10">
+      <StackPanel>
+        <DockPanel>
+          <TextBlock Name="Position" Text="00:00" VerticalAlignment="Center" Margin="0,0,12,0"/>
+          <TextBlock Name="Length" DockPanel.Dock="Right" Text="00:00" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          <Slider Name="Seek" IsMoveToPointEnabled="True" Minimum="0" ValueChanged="SeekChanged"/>
+        </DockPanel>
+        <DockPanel Margin="0,11,0,0" LastChildFill="False">
+          <StackPanel Name="Controls" Orientation="Horizontal">
+            <Button Content="{ui:UiText '−5秒'}" Click="Skip" Tag="-5000"/>
+            <Button Name="Pause" Content="{ui:UiText '一時停止'}" Background="#49DBBB" Width="98" Margin="7,0" Click="Toggle"/>
+            <Button Content="{ui:UiText '＋5秒'}" Click="Skip" Tag="5000"/>
+          </StackPanel>
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <TextBlock Text="{ui:UiText '速度'}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+            <StackPanel Name="Speed" Orientation="Horizontal" IsEnabled="False">
+              <Button Name="NormalSpeed" Content="✓ 1×" Click="ChangeSpeed" Padding="7,9" MinWidth="43" ToolTip="{ui:UiText '通常速度'}"/>
+              <Button Name="DoubleSpeed" Content="2×" Click="ChangeSpeed" Padding="7,9" MinWidth="43" Margin="3,0,0,0" ToolTip="{ui:UiText '2倍速'}"/>
+            </StackPanel>
+            <TextBlock Text="{ui:UiText '音声'}" VerticalAlignment="Center" Margin="12,0,5,0"/>
+            <StackPanel Name="Sound" Orientation="Horizontal" IsEnabled="False">
+              <Button Name="SoundOff" Content="{ui:UiText '✓ 消音'}" Click="ChangeSound" Padding="7,9" MinWidth="58"/>
+              <Button Name="SoundOn" Content="{ui:UiText '音あり'}" Click="ChangeSound" Padding="7,9" MinWidth="58" Margin="3,0,0,0"/>
+            </StackPanel>
+            <TextBlock Name="NoSound" Text="{ui:UiText 'なし'}" VerticalAlignment="Center" Visibility="Collapsed" ToolTip="{ui:UiText 'この録画には音声トラックがありません'}"/>
+          </StackPanel>
+          <TextBlock Name="Status" VerticalAlignment="Center" Foreground="#B7DADE" Margin="8,0,0,0" FontSize="12"/>
+        </DockPanel>
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>

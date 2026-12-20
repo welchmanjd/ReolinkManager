@@ -1,0 +1,1180 @@
+"""Local, read-only client for the Reolink cameras listed in .local/cameras.json."""
+import argparse
+import asyncio
+from contextlib import aclosing, asynccontextmanager, suppress
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from ipaddress import IPv4Address, AddressValueError
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+import threading
+from time import monotonic
+from xml.etree import ElementTree as ET
+
+from reolink_aio.api import Host, ConnectionEnum
+from reolink_aio.baichuan import xmls
+from reolink_aio.baichuan.media_decoder import MediaStream
+from reolink_aio.baichuan.udp_protocol import BaichuanUdpConnection
+from reolink_aio.exceptions import CredentialsInvalidError, ReolinkConnectionError, ReolinkError
+
+ROOT = Path(__file__).resolve().parent
+sys.path.append(str(ROOT))  # The viewer starts Python in isolated mode, which leaves out this folder.
+import extra_settings  # noqa: E402
+
+LOCAL = ROOT / '.local'
+# Models tested with this program, and whether each one runs on a battery. Keep in step with CameraService.cs.
+SUPPORTED_MODELS = {'RLC-810WA': False, 'Argus 3 Ultra': True}
+BATTERY_PORT = 48217  # PC side only. Each further battery camera uses the next port.
+
+
+@dataclass(frozen=True)
+class CameraSpec:
+    ip: str
+    name: str = ''  # An empty name or model is not compared with the device.
+    model: str = ''
+    battery: bool = False
+    port: int = BATTERY_PORT
+
+
+def load_camera_config():
+    try:
+        config = json.loads((LOCAL / 'cameras.json').read_text(encoding='utf-8-sig'))
+        return config if isinstance(config, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def configured_cameras(config):
+    """Read any number of cameras, in any order. Their keys also name local files."""
+    entries = config.get('cameras')
+    cameras = {}
+    port = BATTERY_PORT
+    for key, entry in entries.items() if isinstance(entries, dict) else ():
+        if not re.fullmatch('[A-Za-z0-9_-]{1,32}', key) or not isinstance(entry, dict):
+            continue
+        ip, name, model = (str(entry.get(field) or '').strip() for field in ('ip', 'name', 'model'))
+        battery = entry.get('battery')
+        if not isinstance(battery, bool):
+            battery = SUPPORTED_MODELS.get(model, False)
+        cameras[key] = CameraSpec(ip, name, model, battery, port)
+        port += battery
+    return cameras
+
+
+CAMERA_CONFIG = load_camera_config()
+CAMERAS = configured_cameras(CAMERA_CONFIG)
+# Plain-text login file, used only when .local/credentials.json has no login for the camera.
+CREDENTIALS = ROOT / str(CAMERA_CONFIG.get('credentials_file') or 'credentials.txt')
+BATTERY_WIFI_SSID = CAMERA_CONFIG.get('battery_wifi_ssid') or ''
+JST = timezone(timedelta(hours=9))
+# Device responses, identifiers, credentials and images must never reach the log.
+logging.disable(logging.CRITICAL)
+
+
+class CredentialsFormatError(Exception):
+    pass
+
+
+class CameraConfigError(Exception):
+    pass
+
+
+class WrongDevice(Exception):
+    pass
+
+
+class MissingIdentity(Exception):
+    pass
+
+
+class BatteryUnavailable(Exception):
+    pass
+
+
+def battery_uid(key):
+    try:
+        uid = (LOCAL / f'{key}.uid').read_text(encoding='utf-8-sig').strip()
+    except (OSError, UnicodeError):
+        raise MissingIdentity from None
+    if not re.fullmatch('[A-Z0-9]{16}', uid):
+        raise MissingIdentity
+    return uid
+
+
+def stored_login(entry):
+    login = entry.get('username'), entry.get('password')
+    if not all(isinstance(value, str) and value for value in login):
+        raise CredentialsFormatError
+    return login
+
+
+def credentials(key):
+    """Use the camera's own login if there is one, then the shared one.
+
+    An incomplete entry is an error. The shared password must not reach a camera that has its own.
+    """
+    try:
+        stored = LOCAL / 'credentials.json'
+        if stored.is_file():
+            logins = json.loads(stored.read_text(encoding='utf-8-sig'))
+            own = logins.get('cameras', {}) if isinstance(logins, dict) else None
+            if not isinstance(own, dict) or not isinstance(own.get(key, {}), dict):
+                raise CredentialsFormatError
+            if key in own:
+                return stored_login(own[key])
+            if 'username' in logins or 'password' in logins:
+                return stored_login(logins)
+        data = CREDENTIALS.read_text(encoding='utf-8-sig')
+        values = []
+        for label in ('ユーザー名', 'パスワード'):
+            matches = re.findall(label + r'は「([^\r\n]+)」[。 \t]*$', data, re.MULTILINE)
+            if len(matches) != 1:
+                raise CredentialsFormatError
+            values.append(matches[0])
+        return tuple(values)
+    except (OSError, ValueError):
+        raise CredentialsFormatError from None
+
+
+def error_code(exc):
+    if isinstance(exc, CameraConfigError):
+        return 'camera_config'
+    if isinstance(exc, CredentialsInvalidError):
+        return 'authentication'
+    if isinstance(exc, CredentialsFormatError):
+        return 'credentials_file'
+    if isinstance(exc, WrongDevice):
+        return 'wrong_device'
+    if isinstance(exc, MissingIdentity):
+        return 'missing_uid'
+    if isinstance(exc, BatteryUnavailable):
+        return 'battery_unavailable'
+    if isinstance(exc, OSError) and getattr(exc, 'winerror', 0) == 10048:
+        return 'busy'
+    if isinstance(exc, (ReolinkConnectionError, ConnectionError)):
+        return 'connection'
+    if isinstance(exc, TimeoutError):
+        return 'timeout'
+    return type(exc).__name__
+
+
+@asynccontextmanager
+async def camera(key):
+    spec = CAMERAS[key]
+    try:
+        address = IPv4Address(spec.ip)
+    except AddressValueError:
+        raise CameraConfigError from None
+    if address.is_unspecified or address.is_multicast:
+        raise CameraConfigError
+    transport = ConnectionEnum.udp if spec.battery else ConnectionEnum.tcp
+    options = {'uid': battery_uid(key)} if spec.battery else {}
+    client = Host(spec.ip, *credentials(key), bc_only=True, bc_connection=transport, bc_port=9000, **options)
+    bc = client.baichuan
+    try:
+        if spec.battery:
+            # The generic UDP factory uses an ephemeral port. Bind a dedicated
+            # local one so the Windows inbound rule can be very narrow.
+            bc._connection = BaichuanUdpConnection(
+                spec.ip, spec.port, bc._push_callback, bc._close_callback, uid=client.uid)
+            try:
+                async with asyncio.timeout(12):
+                    await bc._connect_if_needed()
+            except (ReolinkConnectionError, TimeoutError) as exc:
+                if getattr(exc.__cause__, 'winerror', 0) == 10048:
+                    raise exc.__cause__
+                raise BatteryUnavailable from None
+        async with asyncio.timeout(13):
+            await bc.login()
+            info = await bc.get_info()
+            if (spec.model and info.get('type') != spec.model) or (spec.name and info.get('name') not in (None, '', spec.name)):
+                raise WrongDevice
+        yield client, info
+    finally:
+        with suppress(Exception):
+            async with asyncio.timeout(6):
+                await client.logout()
+                if spec.battery and bc._connection is not None and bc._connection.connection_open:
+                    await bc._connection.close()
+
+
+async def describe(client, info, spec):
+    bc = client.baichuan
+    result = {k: info.get(k) for k in ('type', 'hardwareVersion', 'firmwareVersion')}
+    result['errors'] = {}
+    signal_channel = 0 if spec.battery else None
+    queries = [('storage', bc.GetHddInfo), ('signal', lambda: bc.get_wifi_signal(signal_channel)),
+               ('clock', bc.GetTime), ('encoding', lambda: bc.GetEnc(0))]
+    if spec.battery:
+        queries.insert(0, ('battery', lambda: bc.get_battery_info(0)))
+    else:
+        queries.insert(0, ('ports', bc.get_ports))
+    for label, func in queries:
+        try:
+            async with asyncio.timeout(7):
+                data = await func()
+            if label == 'ports':
+                result[label] = {k: data.get(k, {}).get('enable') for k in ('https', 'rtsp', 'onvif')}
+            elif label == 'storage':
+                result[label] = [{'kind': client.hdd_type(n), 'mounted': client.hdd_available(n),
+                                  'formatted': disk.get('format'), 'capacity': disk.get('capacity'), 'free': disk.get('size')}
+                                 for n, disk in enumerate(client.hdd_info)]
+            elif label == 'signal':
+                result[label] = client.wifi_signal(signal_channel)
+            elif label == 'battery':
+                result[label] = client.battery_percentage(0)
+            elif label == 'clock':
+                observed = client.time()
+                if observed is not None:
+                    result[label] = observed.isoformat(timespec='seconds')
+                    result['clock_offset_seconds'] = round((observed - datetime.now(JST)).total_seconds()) if observed.tzinfo else None
+            elif label == 'encoding':
+                result[label] = {s: {'fps': client.frame_rate(0, s), 'kbps': client.bit_rate(0, s)}
+                                 for s in ('main', 'sub')}
+        except Exception as e:
+            result['errors'][label] = error_code(e)
+    return result
+
+
+def save_local(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.close()
+            Path(tmp.name).replace(path)
+        finally:
+            tmp.close()
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def video_tool(name):
+    paths = list(ROOT.glob('ffmpeg-*/bin/' + name + '.exe'))
+    if len(paths) != 1:
+        raise FileNotFoundError
+    return str(paths[0])
+
+
+def probe(data, fmt):
+    cmd = [video_tool('ffprobe'), '-v', 'error', '-protocol_whitelist', 'pipe',
+           '-f', fmt, '-count_frames', '-show_entries',
+           'stream=codec_name,width,height,nb_read_frames', '-of', 'json', 'pipe:0']
+    proc = subprocess.run(cmd, input=data, capture_output=True, timeout=15,
+                          creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+    stream = json.loads(proc.stdout)['streams'][0]
+    if proc.stderr or int(stream['nb_read_frames']) <= 0:
+        raise ValueError
+    return stream
+
+
+async def snapshot(client, folder):
+    image = await client.baichuan.snapshot(0, snapType='main')
+    if not image.startswith(b'\xff\xd8') or not image.endswith(b'\xff\xd9'):
+        raise ValueError
+    detail = await asyncio.to_thread(probe, image, 'mjpeg')
+    save_local(folder / 'snapshot.jpg', image)
+    return detail
+
+
+async def recordings(client, folder, hours=24, day=None):
+    end = datetime.now(JST).replace(microsecond=0)
+    start = end - timedelta(hours=hours)
+    destination = folder / 'recordings.json'
+    if day is not None:
+        start = datetime.combine(day, time.min, JST)
+        end = min(end, start + timedelta(days=1, seconds=-1))
+        destination = folder / f'recordings-{day.isoformat()}.json'
+    clips = await client.baichuan.search_vod_files(0, start, end, 'main')
+    rows = [{'start': c.start_time.isoformat(), 'end': c.end_time.isoformat(),
+             'seconds': int(c.duration.total_seconds()), 'bytes': c.size, 'file': c.file_name}
+            for c in sorted(clips, key=lambda c: c.start_time, reverse=True)
+            if day is None or c.start_time.astimezone(JST).date() == day]
+    meta = {'start': start.isoformat(), 'end': end.isoformat(), 'count': len(rows)}
+    save_local(destination, json.dumps(dict(meta, clips=rows), indent=2).encode())
+    return meta
+
+
+def shift_month(day, offset):
+    year, month = divmod(day.year * 12 + day.month - 1 + offset, 12)
+    return date(year, month + 1, 1)
+
+
+async def recording_calendar(client, folder, first_month, month_count):
+    now = datetime.now(JST)
+    path = folder / 'recording-days.json'
+    try:
+        months = json.loads(path.read_bytes())['months']
+    except (OSError, ValueError, KeyError):
+        months = {}
+    unavailable = []
+    for offset in range(month_count - 1, -1, -1):
+        month = shift_month(first_month, offset)
+        if month > now.date():
+            continue
+        month_key = month.strftime('%Y-%m')
+        if month_key in months and month != shift_month(now.date(), 0):
+            continue
+        start = datetime.combine(month, time.min, JST)
+        end = min(now, datetime.combine(shift_month(month, 1), time.min, JST) - timedelta(seconds=1))
+        try:
+            async with asyncio.timeout(5):
+                result = await client.baichuan.search_vod_days(0, start, end)
+            if not result:
+                raise ValueError('missing month response')
+            months[month_key] = sorted({d.isoformat() for calendar in result for d in calendar if start.date() <= d <= end.date()})
+            save_local(path, json.dumps({'months': months}, indent=2).encode())
+        except Exception:
+            unavailable.append(month_key)
+            if len(unavailable) >= 3:
+                # Keep the requested range explicit even when a device stops answering.
+                unavailable.extend(shift_month(first_month, i).strftime('%Y-%m') for i in range(offset)
+                                   if shift_month(first_month, i).strftime('%Y-%m') not in months)
+                break
+    return {'months': months, 'unavailable': unavailable}
+
+
+async def read_settings(client, info, spec):
+    bc = client.baichuan
+    result = {'checked_at': datetime.now(JST).isoformat(timespec='seconds'),
+              'values': {}, 'errors': {}, 'uninterpreted': {}}
+    values = result['values']
+    overview = await describe(client, info, spec)
+    result['errors'].update(overview['errors'])
+
+    for field, source in [('name', 'name'), ('model', 'type'), ('hardware', 'hardwareVersion'),
+                          ('firmware', 'firmwareVersion'), ('item_number', 'itemNo'), ('serial', 'serialNumber')]:
+        if value := info.get(source):
+            values[field] = value
+    values['ip'] = spec.ip
+    for field in ('signal', 'battery', 'clock', 'clock_offset_seconds'):
+        if overview.get(field) is not None:
+            values[field] = overview[field]
+    for port, enabled in overview.get('ports', {}).items():
+        if enabled in (0, 1):
+            values['port_' + port] = bool(enabled)
+    if not spec.battery and 'ports' not in overview['errors']:
+        for service in ('server', 'http', 'https', 'rtmp', 'rtsp', 'onvif'):
+            port = bc._ports.get(service, {})
+            if 'enable' in port:
+                values[f'port_{service}'] = port['enable']
+            if 'port' in port:
+                values[f'port_{service}_number'] = port['port']
+    storage = next(iter(overview.get('storage', [])), None)
+    if storage is not None:
+        values['sd_mounted'] = storage['mounted']
+        if storage['formatted'] in (0, 1):
+            values['sd_formatted'] = bool(storage['formatted'])
+        for field in ('capacity', 'free'):
+            if storage.get(field) is not None:
+                values['sd_' + field] = round(storage[field] / 1000, 1)
+    enc = client._enc_settings.get(0, {})
+    for profile in ('main', 'sub'):
+        stream = enc.get(profile + 'Stream', {})
+        width, height = stream.get('width'), stream.get('height')
+        if width and height:
+            values[profile + '_size'] = f'{width} × {height}'
+        for field, source in [('codec', 'vType'), ('fps', 'frameRate'), ('kbps', 'bitRate')]:
+            if stream.get(source) is not None:
+                values[f'{profile}_{field}'] = stream[source]
+    if (audio := enc.get('mainStream', {}).get('audio')) in (0, 1):
+        values['audio'] = bool(audio)
+    if spec.battery and 'battery' not in overview['errors']:
+        try:
+            if (temp := client.battery_temperature(0)) is not None:
+                values['battery_temp'] = temp
+            if client.battery_percentage(0) is not None:
+                values['battery_state'] = client.battery_status(0)
+            result['uninterpreted']['battery'] = battery_diagnostics(client._battery.get(0, {}))
+        except (KeyError, ValueError) as exc:
+            result['errors']['battery_details'] = error_code(exc)
+
+    async def read(label, query, value):
+        try:
+            async with asyncio.timeout(6):
+                await query()
+            observed = value()
+            if observed is None:
+                raise ValueError('missing value')
+            values[label] = observed
+        except Exception as exc:
+            result['errors'][label] = error_code(exc)
+
+    async def read_xml(label, command, project=None, channel=0, extra_fields=(), body='', extension='',
+                       group='', parse=None, retry=3):
+        try:
+            async with asyncio.timeout(4):
+                root = ET.fromstring(await bc.send(
+                    cmd_id=command, channel=channel, body=body, extension=extension, retry=retry))
+            if project is not None:
+                values.update(project(root))
+            if extra_fields:
+                extra = pick_settings(root, ((name, path, str) for name, path in extra_fields))
+                result['uninterpreted'].setdefault(label, {}).update(extra)
+            if parse is not None and (extra := parse(root)):
+                result['uninterpreted'].setdefault(group, {}).update(extra)
+            return root
+        except Exception as exc:
+            result['errors'][label] = error_code(exc)
+
+    await read_xml('device', 80, lambda root: pick_settings(root, (
+        ('build', './/buildDay', str), ('configuration_version', './/cfgVersion', str),
+        ('device_detail', './/detail', str),
+    )), channel=None, extra_fields=tuple((name, f'.//{name}') for name in (
+        'IEClient', 'helpVersion', 'pakSuffix', 'cc3200Version', 'spVersion', 'aiVersion')))
+    await read_xml('uid', 114, lambda root: pick_settings(root, (('uid', './/uid', str),)), channel=None)
+    if not spec.battery:
+        await read_xml('firmware_status', 197, lambda root: pick_settings(root, (
+            ('latest_status', './/OnlineNewFirmwareInfo/hasNewFirmware', read_switch),
+        )), channel=None)
+    await read_xml('smart_link', 393, smart_link_settings, channel=None)
+    await read_xml('abilities', 199, channel=None, extra_fields=tuple((name, f'.//{name}') for name in (
+        'autoUpdate', 'audioTalk', 'timelapse', 'IOTLink', 'reportNetinfo', 'networkDiagnosis',
+        'encryptRecord', 'newIspCfg', 'ledCtrl', 'aitype', 'recordCfg', 'sceneModeCfg', 'batteryMode',
+        'rtsp', 'onvif', 'rtmp', 'audioAlarm', 'dynamicReso', 'ptzType', 'autoFocus', 'nasVersion', 'cloudVersion',
+        'diskNum', 'IOInputPortNum', 'IOOutputPortNum', 'gps', 'IOTLinkActionMax', 'pushAlarm',
+    )), parse=extra_settings.all_texts('smartHome.item.name', 'smartHome/item/name'), group='abilities')
+    await read_xml('clock_settings', 104, lambda root: pick_settings(root, (
+        ('date_format', './/SystemGeneral/osdFormat', str), ('time_format', './/SystemGeneral/timeFormat', int),
+        ('login_lock', './/SystemGeneral/loginLock', read_switch),
+    )), channel=None, extra_fields=tuple((name, f'.//SystemGeneral/{name}') for name in (
+        'lockTime', 'allowedTimes', 'language', 'timeZone', 'deviceId')) + (('norm', './/Norm/norm'),))
+    await read_xml('wifi', 116, lambda root: pick_settings(root, (
+        ('wifi_ssid', './/Wifi/ssid', str), ('wifi_channel', './/Wifi/channel', int),
+        ('wifi_band_policy', './/Wifi/freqPolicy', int),
+    )), body=xmls.WifiSSID, extra_fields=tuple((name, f'.//Wifi/{name}') for name in ('type', 'mode', 'countryCode', 'isNVRSsid')))
+    await read_xml('ntp', 38, lambda root: pick_settings(root, (
+        ('ntp_enabled', './/Ntp/enable', read_switch), ('ntp_server', './/Ntp/server', str),
+        ('ntp_port', './/Ntp/port', int), ('ntp_interval', './/Ntp/synchronizeInterval', int),
+    )), channel=None)
+
+    await read_xml('recording', 81, lambda root: project_schedule(root, 'Record', 'recording', 'schedule', detail=True))
+    await read_xml('record_config', 54, lambda root: pick_settings(root, (
+        ('post_seconds', './/RecordCfg/recordDelayTime', int),
+        ('pre_seconds', './/RecordCfg/preRecordTime', int),
+        ('segment_minutes', './/RecordCfg/packageTime', int),
+        ('overwrite_mode', './/RecordCfg/cycle', int),
+    )) | xml_list_value(root, 'post_seconds_choices', './/RecordCfg/timeList/time')
+       | xml_list_value(root, 'overwrite_choices', './/RecordCfg/cyclelist/item'), extra_fields=(
+        ('RecordCfg.recordAbility', './/RecordCfg/recordAbility'),
+    ))
+    await read_xml('timelapse', 319, lambda root: pick_settings(root, (
+        ('timelapse_overwrite', './/timelapseCfg/overwrite', read_switch),
+    )), extra_fields=(('timelapseCfg.maxFileNum', './/timelapseCfg/maxFileNum'),))
+    await read_xml('encoding', 56, lambda root: pick_settings(root, tuple(
+        (f'{profile}_gop', f'.//{profile}Stream/gop/cur', int) for profile in ('main', 'sub')
+    )), extra_fields=tuple((f'{profile}Stream.gop.{field}', f'.//{profile}Stream/gop/{field}')
+                           for profile in ('main', 'sub') for field in ('min', 'max'))
+        + tuple((f'{profile}Stream.{field}', f'.//{profile}Stream/{field}')
+                for profile in ('main', 'sub') for field in ('encoderType', 'encoderProfile'))
+        + (('isNoTranslateFrame', './/isNoTranslateFrame'),))
+
+    if spec.battery:
+        await read('pir', lambda: bc.GetPirInfo(0), lambda: client.pir_enabled(0))
+        if client.pir_enabled(0) is not None:
+            result['values']['pir_sensitivity'] = client.pir_sensitivity(0)
+        await read_xml('detection', 212, lambda root: pick_settings(root, (
+            ('pir_reduce_false_alarm', './/rfAlarmCfg/reduceFalseAlarm', read_switch),
+        )), extra_fields=tuple((name, f'.//rfAlarmCfg/{name}') for name in ('interval', 'maxAlarmTime')))
+        await read_xml('power', 626, extra_fields=tuple((name, f'.//BatteryMode/{name}') for name in (
+            'batteryMode', 'pirEnable', 'pirCdSec', 'recEnable', 'recordTimeSec', 'pirSensitive', 'autoLongrun',
+        )))
+        await read_xml('scene', 601, lambda root: pick_settings(root, (
+            ('scene_mode', './/sceneModeCfg/enable', read_switch),
+        )), channel=None, extra_fields=(('curSceneId', './/sceneModeCfg/curSceneId'),))
+        await read_xml('ai_extend_record', 655, lambda root: pick_settings(root, (
+            ('ai_extend_record', './/aiExtendRecord/enable', read_switch),
+        )))
+    else:
+        await read('motion_sensitivity', lambda: bc.GetMdAlarm(0), lambda: client.md_sensitivity(0))
+        await read_xml('motion_schedule', 46, lambda root: xml_motion_schedule(root), group='detection', parse=extra_settings.motion_area)
+        await read_xml('day_night_threshold', 296, lambda root: pick_settings(root, (
+            ('day_night_state', './/DayNightThreshold/stat', str),
+            ('day_night_threshold', './/DayNightThreshold/thresholdval/cur', int),
+            ('day_night_threshold_min', './/DayNightThreshold/thresholdval/min', int),
+            ('day_night_threshold_max', './/DayNightThreshold/thresholdval/max', int),
+        )), group='image', parse=extra_settings.fields('DayNightThreshold/threshold'))
+    for kind in ('people', 'vehicle', 'dog_cat'):
+        await read_xml(kind, 342, lambda root: pick_settings(root, (
+            (kind, './/AiDetectCfg/sensitivity', int), (kind + '_delay', './/AiDetectCfg/stayTime', int),
+            *((kind + '_' + field, f'.//AiDetectCfg/{field}', int) for field in (
+                'minTargetWidth', 'minTargetHeight', 'maxTargetWidth', 'maxTargetHeight',
+            )),
+        )), body=xmls.GetAiAlarm.format(channel=0, ai_type=kind), group='detection', parse=extra_settings.ai_detection(kind))
+    for kind in ('other', 'face'):
+        await read_xml(kind, 342, body=xmls.GetAiAlarm.format(channel=0, ai_type=kind), group='detection',
+                       parse=extra_settings.ai_detection(kind, settings=True))
+    if spec.battery:
+        await read_xml('motion_area', 46, group='detection', parse=extra_settings.motion_area)
+    await read_xml('detection', 299, extra_fields=tuple((name, f'.//AiCfg/{name}') for name in (
+        'smartTrack', 'smartTrackMode', 'smartTrackModeAbility', 'smartTrackType',
+        'smartTrackPt', 'smartTrackObjectStopDelay', 'smartTrackObjectDisappearDelay', 'detectType',
+    )))
+    await read('light_mode', lambda: bc.get_floodlight(0), lambda: client.whiteled_mode(0))
+    light = client.whiteled_settings(0) or {}
+    for field, source in [('light_brightness', 'bright'), ('light_seconds', 'event_on_time')]:
+        if (value := light.get(source)) is not None:
+            values[field] = value
+    await read_xml('light', 289, lambda root: pick_settings(root, (
+        ('light_detect_types', './/FloodlightTask/detectType', detection_names),
+        ('light_brightness_min', './/FloodlightTask/brightness_min', int),
+        ('light_brightness_max', './/FloodlightTask/brightness_max', int),
+    )) | xml_light_schedule(root), extra_fields=tuple((path.replace('/', '.'), f'.//FloodlightTask/{path}') for path in (
+        'preview_auto', 'lightSensThreshold/min', 'lightSensThreshold/max', 'lightSensThreshold/lightCur',
+        'lightSensThreshold/darkCur', 'lightSensThreshold/lightDef', 'lightSensThreshold/darkDef',
+        'FloodlightScheduleList/maxNum', 'nightLongViewMultiBrightness/enable',
+        *(f'nightLongViewMultiBrightness/{part}/{field}' for part in ('alarmBrightness', 'alarmDelay')
+          for field in ('cur', 'def', 'min', 'max')),
+    )), group='light', parse=extra_settings.fields(('schedule.startHour / startMin / endHour / endMin', *(
+        f'FloodlightTask/schedule/{part}' for part in ('startHour', 'startMin', 'endHour', 'endMin')))))
+    await read_xml('network', 76, lambda root: pick_settings(root, (
+        ('net_mask', './/Ip/mask', str), ('net_gateway', './/Ip/gateway', str),
+        ('net_mac', './/Ip/mac', str), ('net_dns1', './/Dns/dns1', str), ('net_dns2', './/Dns/dns2', str),
+        ('net_dhcp', './/Dhcp/enable', read_switch),
+    )), channel=0 if spec.battery else None)
+    await read_xml('osd', 44, lambda root: pick_settings(root, (
+        ('osd_name', './/OsdChannelName/enable', read_switch),
+        ('osd_time', './/OsdDatetime/enable', read_switch),
+        ('osd_watermark', './/enWatermark', read_switch), ('motion_mark', './/motionMark', read_switch),
+    )) | osd_positions(root), extra_fields=tuple((f'{section}.{field}', f'.//{section}/{field}')
+                            for section in ('OsdChannelName', 'OsdDatetime')
+                            for field in ('topLeftX', 'topLeftY', 'width', 'height', 'enBgcolor')))
+    picture = await read_xml('image', 26, lambda root: pick_settings(root, (
+        ('image_flip', './/flip', read_switch), ('image_mirror', './/mirror', read_switch),
+        ('image_day_night', './/DayNight/mode', str), ('image_flicker', './/PowerLineFrequency/mode', str),
+        ('image_flicker_enabled', './/PowerLineFrequency/enable', read_switch),
+        ('image_brightness', './/VideoInput/bright', int), ('image_contrast', './/VideoInput/contrast', int),
+        ('image_saturation', './/VideoInput/saturation', int), ('image_sharpness', './/VideoInput/sharpen', int),
+        ('image_exposure', './/Exposure/mode', str), ('image_tint', './/VideoInput/hue', int),
+        ('image_white_balance', './/Scene/mode', str), ('image_red_gain', './/Scene/Redgain/cur', int),
+        ('image_blue_gain', './/Scene/Bluegain/cur', int), ('image_backlight', './/BLC/enable', read_switch),
+        ('image_backlight_value', './/BLC/backlight/cur', int), ('image_dynamic_range', './/BLC/dynamicrange/cur', int),
+        ('image_noise_reduction', './/nr3d/enable', read_switch), ('image_noise_strength', './/nr3d/value', str),
+    )), extra_fields=tuple((path.replace('/', '.'), f'.//{path}') for path in (
+        'Exposure/Gainctl/curMin', 'Exposure/Gainctl/curMax', 'Exposure/Shutterctl/curMin',
+        'Exposure/Shutterctl/curMax', 'Exposure/gainLevel', 'Exposure/shutterLevel', 'Scene/modeList',
+        'BLC/mode', 'DayNight/Threshold', 'DayNight/IrcutMode', 'constantFrameRate', 'firstFrameStrategy',
+        *(f'{mode}/{field}' for mode in ('bdDayColor', 'bdNight', 'bdNightColor')
+          for field in ('mode', 'bright/cur', 'dark/cur')),
+    )))
+    await read_xml('privacy_mask', 52, lambda root: pick_settings(root, (
+        ('privacy_mask', './/Shelter/enable', read_switch),
+    )) | privacy_mask_regions(root))
+    await read('audio_volume', lambda: bc.GetAudioCfg(0), lambda: client._audio_settings.get(0, {}).get('volume'))
+    await read_xml('audio_noise', 439, lambda root: pick_settings(root, (
+        ('audio_noise_enabled', './/aiDenoise/enable', read_switch), ('audio_noise_level', './/aiDenoise/level', int),
+    )))
+    await read('status_led', lambda: bc.get_status_led(0), lambda: client._status_led_settings.get(0, {}).get('state'))
+    if state := client._ir_settings.get(0, {}).get('state'):
+        values['ir_mode'] = state
+    await read_xml('siren', 232, lambda root: project_schedule(root, 'AudioTask', 'siren', 'siren_schedule', detail=True))
+    for label, command, section in (('email', 217, 'EmailTask'), ('ftp', 70, 'FtpTask'), ('push', 219, 'PushTask')):
+        await read_xml(label, command, lambda root: project_schedule(root, section, label, label + '_schedule', detail=True))
+    await read_xml('push_config', 363, lambda root: pick_settings(root, (
+        ('push_interval', './/PushCfg/interval', int), ('push_rich', './/PushCfg/richNotificationEnable', read_switch),
+    )), channel=None, extra_fields=(('PushCfg.consentAgreement', './/PushCfg/consentAgreement'),))
+    await read_xml('mail_config', 42, email_settings, channel=None,
+                   extra_fields=tuple((f'Email.{field}', f'.//Email/{field}') for field in (
+                       'emailAuthTypeList', 'emailLoginType', 'anonymous', 'attachmentType', 'textType', 'emailAttachType',
+                   )))
+    await read_xml('ftp_config', 68, ftp_settings, channel=None,
+                   extra_fields=tuple((f'Ftp.{field}', f'.//Ftp/{field}') for field in (
+                       'mode', 'autoDir', 'picPolicy', 'videoPolicy', 'streamType', 'ftpVersion', 'intervals',
+                       'picIntervals', 'picWidth', 'picHeight', 'fileLen', 'bnameEncrypt', 'delay', 'picType',
+                   )))
+    await read_xml('users', 58, user_settings, channel=None, extension=xmls.UserList.format(username=bc._username))
+    await read_xml('online_users', 120, extra_settings.online_users, channel=None)
+    all_permissions = xmls.AbilityInfo.replace(
+        'image, video', 'system, network, alarm, record, video, image').format(username=bc._username)
+    with suppress(TimeoutError):  # Never let a camera that ignores these commands delay the other values for long.
+        async with asyncio.timeout(25):
+            for group, command, channel, parse in extra_settings.EXTRA_READS:
+                await read_xml(f'{group}_{command}', command, channel=channel, group=group, parse=parse, retry=1,
+                               extension=all_permissions if command == 151 else '')
+            if picture is not None:
+                await read_xml('image_default', 132, group='image',
+                               parse=lambda root: extra_settings.image_changes(picture, root))
+    if spec.battery and not valid_battery_signal(values.get('signal')):
+        values.pop('signal', None)
+        # NetInfo can arrive after login. The host-level query also works once Wi-Fi is ready.
+        for attempt in range(3):
+            signal = client.wifi_signal(None)
+            if valid_battery_signal(signal):
+                break
+            if attempt < 2:
+                await asyncio.sleep(2)
+                with suppress(ReolinkError, TimeoutError):
+                    async with asyncio.timeout(2):
+                        await bc.get_wifi_signal()
+        if valid_battery_signal(signal):
+            values['signal'] = signal
+            result['errors'].pop('signal', None)
+    result['assessment'] = assess_settings(result['uninterpreted'], values)
+    return result
+
+
+# Bits of the ability numbers, as decoded by reolink_aio. Other bits are left alone. The preview light and the push bits
+# come from comparing the two tested models with the pages that the official app shows for each of them.
+ABILITY_BITS = {
+    'aitype': {1: 'people', 2: 'vehicle', 3: 'face', 4: 'dog_cat', 6: 'other', 7: 'tracking', 8: 'delay',
+               9: 'sensitivity', 17: 'package', 22: 'tracking', 25: 'tamper'},
+    'ledCtrl': {0: 'status_led', 3: 'preview_light', 5: 'light_timer', 12: 'ir_brightness', 17: 'color_temperature', 19: 'event_light'},
+    'newIspCfg': {0: 'day_night', 1: 'anti_flicker', 2: 'exposure', 8: 'brightness', 9: 'contrast',
+                  10: 'saturation', 11: 'hue', 12: 'sharpness', 14: 'shadows'},
+    'recordCfg': {7: 'pre_record', 8: 'ai_extend'},
+    'pushAlarm': {2: 'push_interval', 5: 'push_picture'},
+}
+
+
+def assess_settings(raw, values=None):
+    """Decode ability numbers, and find values that do not describe this camera.
+
+    Firmware answers with a common template for functions that the camera lacks. Some replies
+    also hold meaningless numbers. Both look like settings unless they are marked.
+    """
+    def number(group, name):
+        try:
+            return int(raw.get(group, {}).get(name, ''))
+        except (TypeError, ValueError):
+            return None
+
+    abilities = {}
+    for name, bits in ABILITY_BITS.items():
+        value = number('abilities', name)
+        if value is not None and value >= 0:
+            abilities[name] = list(dict.fromkeys(feature for bit, feature in bits.items() if value >> bit & 1))
+    if 'ledCtrl' in abilities and number('abilities', 'ledCtrl') & 6 == 6:
+        abilities['ledCtrl'].append('spotlight')
+
+    def rows(group, prefix=''):
+        return [f'{group}/{name}' for name in raw.get(group, {}) if name.startswith(prefix)]
+
+    template = []
+    if picture := abilities.get('newIspCfg'):  # Older firmware reports 0 and lists its functions elsewhere.
+        if 'exposure' not in picture:
+            template += rows('image', 'Exposure.') + ['image_exposure']
+        if 'hue' not in picture:
+            template.append('image_tint')
+        if 'shadows' not in picture:
+            template += rows('image', 'bd')
+    if number('detection', 'smartTrackModeAbility') == 0:
+        template += rows('detection', 'smartTrack')
+    if number('abilities', 'ptzType') == 0:
+        template += rows('ptz')
+    for kind in ('face', 'other'):
+        if 'aitype' in abilities and kind not in abilities['aitype']:
+            template += rows('detection', f'AiDetectCfg[{kind}]')
+    if raw.get('wifi', {}).get('mode') == 'station' and raw.get('remote', {}).get('LinkType.type') == 'PPPOE':
+        template.append('remote/LinkType.type')
+    if 'spotlight' not in abilities.get('ledCtrl', ['spotlight']):
+        template += rows('light') + ['light_mode', 'light_brightness', 'light_brightness_min', 'light_brightness_max',
+                                     'light_seconds', 'light_detect_types', 'light_schedule']
+    if lights := abilities.get('ledCtrl'):
+        if 'status_led' not in lights:
+            template.append('status_led')
+        if 'preview_light' not in lights:
+            template += rows('light', 'preview_auto')
+        if 'light_timer' not in lights:
+            template += rows('light', 'schedule.')
+    if push := abilities.get('pushAlarm'):
+        template += [field for field, ability in (('push_interval', 'push_interval'), ('push_rich', 'push_picture'))
+                     if ability not in push]
+    template += rows('detection', 'AiDetectCfg[other].area')  # Non-detection zones do not apply to other motion.
+    invalid = []
+    if any(number('power', name) not in (None, 0, 1) for name in ('pirEnable', 'recEnable')):
+        invalid += rows('power')
+    if (number('detection', 'maxAlarmTime') or 0) < 0:
+        invalid.append('detection/maxAlarmTime')
+    if number('wifi', 'type') == 2 and (values or {}).get('wifi_channel', 36) <= 14:
+        invalid.append('wifi_channel')  # These channels do not exist at 5 GHz.
+    return {'abilities': abilities, 'template': list(dict.fromkeys(template)), 'invalid': invalid}
+
+
+def battery_diagnostics(battery):
+    # The library renames lowPower but preserves the other selected device values.
+    fields = ('voltage', 'current', 'adapterStatus', 'batteryVersion', 'lowPower', 'powerSupplyStatus')
+    result = {}
+    for name in fields:
+        value = battery.get('lowPowerFlag' if name == 'lowPower' else name)
+        if isinstance(value, (str, int)) and value != '':
+            result[name] = value
+    return result
+
+
+def read_switch(value):
+    if value not in ('0', '1', 'open', 'close', 'on', 'off', 'true', 'false'):
+        raise ValueError('unrecognized switch')
+    return value in ('1', 'open', 'on', 'true')
+
+
+def valid_battery_signal(value):
+    return isinstance(value, int) and -127 <= value < 0 and value != -10
+
+
+def xml_list_value(root, key, path):
+    values = [item.text.strip() for item in root.findall(path)
+              if item.text and re.fullmatch(r'-?\d{1,6}', item.text.strip())]
+    return {key: '、'.join(values)} if values else {}
+
+
+def clock_span(root, start, end):
+    parts = pick_settings(root, tuple((field, field, int) for field in (start + 'Hour', start + 'Min', end + 'Hour', end + 'Min')))
+    if len(parts) == 4:
+        return f'{parts[start + "Hour"]:02}:{parts[start + "Min"]:02}〜{parts[end + "Hour"]:02}:{parts[end + "Min"]:02}'
+    return None
+
+
+def xml_light_schedule(root):
+    schedule = root.find('.//lightAlarmSchedule')
+    span = clock_span(schedule, 'start', 'end') if schedule is not None else None
+    return {'light_schedule': span} if span else {}
+
+
+def xml_motion_schedule(root):
+    intervals = []
+    for row in root.findall('.//sensitivityInfoList/sensitivityInfo'):
+        fields = pick_settings(row, tuple((field, field, int) for field in (
+            'beginHour', 'beginMinute', 'endHour', 'endMinute', 'sensitivity',
+        )))
+        if len(fields) == 5:
+            intervals.append(f'{fields["beginHour"]:02}:{fields["beginMinute"]:02}〜'
+                             f'{fields["endHour"]:02}:{fields["endMinute"]:02}　感度 {fields["sensitivity"]}')
+    return {'motion_schedule': ' / '.join(intervals)} if intervals else {}
+
+
+def detection_names(value):
+    names = {'people': '人物', 'vehicle': '車両', 'dog_cat': '動物', 'MD': '任意の動き', 'other': 'その他の動き'}
+    return '、'.join(names.get(kind, kind) for kind in map(str.strip, value.split(',')) if kind)
+
+
+def email_settings(root):
+    email = root.find('.//Email')
+    if email is None:
+        return {}
+    recipients = sum(bool(email.findtext(f'address{i}', '').strip()) for i in (1, 2, 3))
+    return {'email_recipient_count': recipients} | pick_settings(email, (
+        ('email_host', 'smtpServer', str), ('email_port', 'smtpPort', int), ('email_ssl', 'ssl', read_switch),
+        ('email_interval', 'interval', int), ('email_auth', 'emailAuthType', str), ('email_auth_status', 'emailAuthStatus', str),
+    ))
+
+
+def ftp_settings(root):
+    ftp = root.find('.//Ftp')
+    if ftp is None:
+        return {}
+    return {'ftp_server_configured': bool(ftp.findtext('server', '').strip())} | pick_settings(ftp, (
+        ('ftp_host', 'server', str), ('ftp_port', 'port', int), ('ftp_anonymous', 'nonymous', read_switch),
+        ('ftp_require_tls', 'onlyFtps', read_switch), ('ftp_remote_dir', 'remoteDir', str),
+    ))
+
+
+def user_settings(root):
+    listing = root.find('.//UserList')
+    if listing is None:
+        return {}
+    users = []
+    for row in listing.findall('User'):
+        name, level = row.findtext('userName'), row.findtext('userLevel')
+        if name:
+            role = {'1': '管理者', '2': 'ユーザー'}.get(level, f'種別 {level}' if level else '種別未取得')
+            users.append(f'{name}（{role}）')
+    return {'users': '\n'.join(users)} if users else {}
+
+
+def smart_link_settings(root):
+    listing = root.find('.//IOTBindInfoList')
+    if listing is None:
+        return {}
+    items = listing.findall('item')
+    if len(listing) and not items:
+        return {}
+    return xml_list_value(root, 'smart_link_modes', './/IOTBindInfoList/item/mode') | {'smart_link': len(items)}
+
+
+# 65536 is the right or bottom edge and 65537 is the center. Firmware uses 0 or 1 for the left or top edge.
+OSD_POSITIONS = {(x, y): label for start in '01' for (x, y), label in {
+    (start, start): '左上', ('65537', start): '上中央', ('65536', start): '右上',
+    (start, '65536'): '左下', ('65537', '65536'): '下中央', ('65536', '65536'): '右下',
+}.items()}
+
+
+def osd_positions(root):
+    result = {}
+    for key, section in (('osd_name_position', 'OsdChannelName'), ('osd_time_position', 'OsdDatetime')):
+        x = root.findtext(f'.//{section}/topLeftX')
+        y = root.findtext(f'.//{section}/topLeftY')
+        label = OSD_POSITIONS.get((x, y))
+        if label:
+            result[key] = label
+        elif x is not None and y is not None:
+            result[key] = f'位置コード {x}, {y}'
+    return result
+
+
+def privacy_mask_regions(root):
+    mask = root.find('Shelter')
+    if mask is None:
+        return {}
+    return {'privacy_regions': len(mask.findall('./shelterList/Shelter'))}
+
+
+def pick_settings(root, fields):
+    result = {}
+    for field, path, convert in fields:
+        if text := root.findtext(path):
+            with suppress(ValueError):
+                result[field] = convert(text.strip())
+    return result
+
+
+def project_schedule(root, element, enabled_key, schedule_key, detail=False):
+    result = pick_settings(root, ((enabled_key, f'.//{element}/enable', read_switch),))
+    schedules = {}
+    tables = {}
+    for row in root.findall(f'.//{element}/typeScheduleList/item'):
+        kind, table = row.findtext('type'), row.findtext('valueTable', '').strip()
+        if kind in ('MD', 'Normal', 'people', 'vehicle', 'dog_cat', 'other') and len(table) == 168 and set(table) <= {'0', '1'}:
+            schedules[kind] = table.count('1')
+            if detail:
+                tables[kind] = table
+    if schedules:
+        result[schedule_key] = schedules
+    if tables:
+        result[schedule_key + '_hours'] = tables
+    return result
+
+
+def wifi_scan_result(response, ssid):
+    root = ET.fromstring(response)
+    if root.find('.//Wifi') is None:
+        raise ValueError('missing Wi-Fi scan response')
+    samples = []
+    for network in root.findall('.//udidList/udid'):
+        if network.findtext('name') != ssid:
+            continue
+        try:
+            signal = int(network.findtext('signal') or '')
+        except ValueError:
+            continue
+        if -127 <= signal < 0:
+            samples.append(signal)
+    return {'ssid': ssid, 'count': len(samples), 'min_dbm': min(samples, default=None),
+            'max_dbm': max(samples, default=None), 'checked_at': datetime.now(JST).isoformat(timespec='seconds')}
+
+
+async def scan_battery_wifi(client):
+    body = xmls.WifiSSID.replace('<scanAp>0</scanAp>', '<scanAp>1</scanAp>')
+    async with asyncio.timeout(15):
+        response = await client.baichuan.send(cmd_id=116, channel=0, body=body)
+    target = BATTERY_WIFI_SSID if isinstance(BATTERY_WIFI_SSID, str) else ''
+    target = target or ET.fromstring(response).findtext('.//Wifi/ssid', '')
+    result = wifi_scan_result(response, target)
+    signal = client.wifi_signal(None)
+    if not valid_battery_signal(signal):
+        with suppress(ReolinkError, TimeoutError):
+            async with asyncio.timeout(3):
+                await client.baichuan.get_wifi_signal()
+        signal = client.wifi_signal(None)
+    result['connected_dbm'] = signal if valid_battery_signal(signal) else None
+    return result
+
+
+class ClipUnavailable(Exception):
+    pass
+
+
+class ClipNotIndexed(ClipUnavailable):
+    pass
+
+
+def recording_range(key, start_epoch, end_epoch, day=None):
+    """Only request a clip still in the local SD index. Never use a filename as a path."""
+    if key not in CAMERAS or not start_epoch or not end_epoch or end_epoch <= start_epoch:
+        raise ClipNotIndexed
+    name = 'recordings.json' if day is None else f'recordings-{day.isoformat()}.json'
+    path = ROOT / 'output' / key / name
+    try:
+        index = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        raise ClipNotIndexed from None
+    for row in index['clips']:
+        start, end = (datetime.fromisoformat(row[k]).astimezone(JST) for k in ('start', 'end'))
+        if start.timestamp() == start_epoch and end.timestamp() == end_epoch:
+            return start, end
+    raise ClipNotIndexed
+
+
+async def fetch_clip(client, start, end, profile, path):
+    # Use the same Baichuan media demuxer as stream_mp4. Write a seekable MP4
+    # directly to the local file, without transcoding or holding a full clip in RAM.
+    media = MediaStream()
+    seconds = int((end - start).total_seconds())
+    process = await asyncio.create_subprocess_exec(
+        video_tool('ffmpeg'), '-nostdin', '-n', '-v', 'error', '-protocol_whitelist', 'pipe',
+        '-f', 'mpegts', '-i', 'pipe:0', '-map', '0:v:0', '-map', '0:a:0?',
+        '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-t', str(seconds), '-f', 'mp4', str(path),
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        chunks = client.baichuan._download_recording(0, start, end, profile, media)
+        update = 0
+        async with aclosing(chunks), aclosing(media._decode_mpegts(chunks)) as packets:
+            async for packet in packets:
+                if packet:
+                    process.stdin.write(packet)
+                    await process.stdin.drain()
+                if monotonic() >= update:
+                    print(min(99, int(100 * media.video_duration / seconds)), flush=True)
+                    update = monotonic() + 0.35
+                if media.video_duration >= seconds:
+                    break
+        process.stdin.close()
+        if await process.wait() != 0 or not path.stat().st_size:
+            raise ClipUnavailable
+        if media.video_duration + min(3, seconds * 0.25) < seconds:
+            raise ClipUnavailable
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
+async def playback(args):
+    if not args.camera or not re.fullmatch('[a-f0-9]{32}', args.ticket or ''):
+        raise ClipUnavailable
+    start, end = recording_range(args.camera, args.start, args.end, args.date)
+    directory = LOCAL / 'playback'
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / (args.ticket + '.mp4')
+    if path.exists():
+        raise FileExistsError
+    if args.watch:
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+
+        def on_close():
+            with suppress(OSError, RuntimeError):
+                os.read(0, 1)
+                loop.call_soon_threadsafe(task.cancel)
+
+        threading.Thread(target=on_close, daemon=True).start()
+    try:
+        async with camera(args.camera) as (client, _), asyncio.timeout(180):
+            await fetch_clip(client, start, end, args.profile, path)
+        print(100, flush=True)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+async def inspect_camera(key):
+    folder = ROOT / 'output' / key
+    async with camera(key) as (client, info):
+        result = await describe(client, info, CAMERAS[key])
+        for label, func in [('snapshot', snapshot), ('recordings', recordings)]:
+            try:
+                async with asyncio.timeout(40):
+                    result[label] = await func(client, folder)
+            except Exception as e:
+                result['errors'][label] = error_code(e)
+    save_local(folder / 'summary.json', json.dumps(result, indent=2).encode())
+    return result
+
+
+VIDEO_FORMATS = {'H264': 'h264', 'H265': 'hevc'}
+
+
+async def live_video(client, profile):
+    """Read a single authenticated channel-0 Preview session, video only."""
+    bc = client.baichuan
+    code = {'main': 0, 'sub': 1}[profile]
+    handle = code * 256
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n<body><Preview version="1.1">'
+           f'<channelId>0</channelId><handle>{handle}</handle>'
+           f'<streamType>{profile}Stream</streamType></Preview></body>')
+    # Preview uses the low message byte for the stream number. reolink_aio
+    # 0.23.4 exposes generic payloads but has no high-level live preview call.
+    message = 0x100 + code
+    queue_key = (3, message << 8)
+    queue = asyncio.Queue()
+    bc._payload_queue[queue_key] = queue
+    media = MediaStream()
+    try:
+        await bc.send(cmd_id=3, body=xml, ch_id=0, mess_id=message, retry=1)
+        while True:
+            async with asyncio.timeout(6):
+                chunk = await queue.get()
+            if not chunk:
+                break
+            if queue.qsize() > 160 or media._pending_len > 8 * 1024 * 1024:
+                raise BufferError
+            media.decode_chunk(chunk, final=False)
+            for frame in media.video_frames:
+                yield media.video_codec, frame
+            media.video_frames.clear()
+            media.frame_us.clear()
+            media.i_frame_indices.clear()
+            media._keyframe_times.clear()
+            media.audio_frames.clear()
+            media.audio_us.clear()
+    finally:
+        bc._payload_queue.pop(queue_key, None)
+        with suppress(Exception):
+            async with asyncio.timeout(3):
+                await bc.send(cmd_id=4, body=xml, ch_id=0, mess_id=message, retry=1)
+
+
+async def check_live(key, profile):
+    frames = []
+    target = 40 if profile == 'sub' else 80
+    async with camera(key) as (client, _), asyncio.timeout(18):
+        async with aclosing(live_video(client, profile)) as stream:
+            async for codec, frame in stream:
+                frames.append(frame)
+                if len(frames) >= target:
+                    break
+    if len(frames) < target:
+        raise EOFError
+    result = await asyncio.to_thread(probe, b''.join(frames), VIDEO_FORMATS[codec])
+    if int(result['nb_read_frames']) != target:
+        raise ValueError
+    return result
+
+
+async def view(key):
+    """Pipe BGR frames to the Windows viewer, keeping the source aspect ratio."""
+    stop = threading.Event()
+
+    def wait_for_parent():
+        try:
+            os.read(0, 1)
+        except OSError:
+            pass
+        finally:
+            stop.set()
+
+    threading.Thread(target=wait_for_parent, daemon=True).start()
+    size = '896:512' if CAMERAS[key].battery else '640:360'
+    ffmpeg = source = None
+    async with camera(key) as (client, _):
+        try:
+            async with aclosing(live_video(client, 'sub')) as stream:
+                async for codec, frame in stream:
+                    if stop.is_set():
+                        return
+                    if ffmpeg is None:
+                        source, ffmpeg = codec, await start_decoder(codec, size)
+                    if codec != source:
+                        raise ValueError
+                    ffmpeg.stdin.write(frame)
+                    async with asyncio.timeout(5):
+                        await ffmpeg.stdin.drain()
+            raise EOFError
+        finally:
+            if ffmpeg is not None:
+                ffmpeg.stdin.close()
+                if ffmpeg.returncode is None:
+                    with suppress(ProcessLookupError):
+                        ffmpeg.kill()
+                await ffmpeg.wait()
+
+
+async def start_decoder(codec, size):
+    scale = f'scale={size}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={size}:(ow-iw)/2:(oh-ih)/2'
+    return await asyncio.create_subprocess_exec(
+        video_tool('ffmpeg'), '-nostdin', '-loglevel', 'error',
+        '-protocol_whitelist', 'pipe', '-f', VIDEO_FORMATS[codec], '-threads', '1',
+        '-probesize', '32768', '-analyzeduration', '0', '-i', 'pipe:0',
+        '-an', '-filter_threads', '1', '-vf', scale,
+        '-fps_mode', 'passthrough', '-pix_fmt', 'bgr24', '-f', 'rawvideo', 'pipe:1',
+        stdin=subprocess.PIPE, stdout=sys.stdout.buffer, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+async def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['info', 'refresh', 'check', 'view', 'playback', 'history', 'calendar', 'settings', 'wifi-scan'])
+    parser.add_argument('--camera', choices=list(CAMERAS))
+    parser.add_argument('--profile', choices=['main', 'sub'], default='sub')
+    parser.add_argument('--start', type=int)
+    parser.add_argument('--end', type=int)
+    parser.add_argument('--ticket')
+    parser.add_argument('--watch', action='store_true')
+    parser.add_argument('--date', type=date.fromisoformat)
+    parser.add_argument('--months', type=int, choices=range(1, 13), default=12)
+    args = parser.parse_args()
+    if args.action in ('calendar', 'settings', 'wifi-scan'):
+        if not args.camera:
+            parser.error('specify one camera')
+        if args.action == 'calendar' and (args.date is None or args.date.day != 1 or args.date > datetime.now(JST).date()):
+            parser.error('calendar requires the first day of a non-future month')
+        if args.action == 'wifi-scan' and not CAMERAS[args.camera].battery:
+            parser.error('wifi-scan is available for battery cameras')
+        try:
+            async with camera(args.camera) as (client, info):
+                if args.action == 'calendar':
+                    result = await recording_calendar(client, ROOT / 'output' / args.camera, args.date, args.months)
+                elif args.action == 'wifi-scan':
+                    result = await scan_battery_wifi(client)
+                else:
+                    result = await read_settings(client, info, CAMERAS[args.camera])
+                print(json.dumps(result), flush=True)
+            return 0
+        except Exception as e:
+            print(error_code(e), file=sys.stderr)
+            return 1
+    if args.action == 'history':
+        if not args.camera or args.date is None or args.date > datetime.now(JST).date():
+            parser.error('history requires a camera and a non-future date')
+        try:
+            async with asyncio.timeout(55), camera(args.camera) as (client, _):
+                await recordings(client, ROOT / 'output' / args.camera, day=args.date)
+            return 0
+        except Exception as e:
+            print(error_code(e), file=sys.stderr)
+            return 1
+    if args.action == 'playback':
+        try:
+            await playback(args)
+            return 0
+        except asyncio.CancelledError:
+            return 2
+        except Exception as e:
+            print(error_code(e), file=sys.stderr)
+            return 1
+    if args.action == 'view':
+        if not args.camera:
+            parser.error('view requires --camera')
+        try:
+            await view(args.camera)
+            return 0
+        except Exception as e:
+            print(error_code(e), file=sys.stderr)
+            return 1
+    failed = False
+    for key in [args.camera] if args.camera else [k for k, spec in CAMERAS.items() if not spec.battery]:
+        try:
+            if args.action == 'info':
+                async with camera(key) as (client, info):
+                    result = await describe(client, info, CAMERAS[key])
+                failed |= bool(result['errors'])
+            elif args.action == 'check':
+                result = await check_live(key, args.profile)
+            else:
+                result = await inspect_camera(key)
+                failed |= bool(result['errors'])
+        except Exception as e:
+            result = {'error': error_code(e)}
+            failed = True
+        print(json.dumps({key: result}), flush=True)
+    return int(failed)
+
+
+if __name__ == '__main__':
+    sys.exit(asyncio.run(main()))
