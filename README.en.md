@@ -4,6 +4,10 @@
 
 Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on the local network. It displays snapshots, live video, SD card recordings, and camera settings. The project is independent of Reolink.
 
+![Reolink Manager main window showing snapshots for three cameras and a list of SD card recordings](docs/screenshots/reolink-manager-en.png)
+
+*The screenshot uses sample camera images and a sample recording list.*
+
 ## Install and configure
 
 1. Install the Windows .NET 10 SDK, Python 3.14, and 64-bit VLC. Extract an FFmpeg build containing `ffmpeg.exe` and `ffprobe.exe` to an `ffmpeg-*/bin` directory under the project root.

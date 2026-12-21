@@ -17,6 +17,8 @@
 *.jpg
 *.jpeg
 *.png
+!/docs/screenshots/reolink-manager-ja.png
+!/docs/screenshots/reolink-manager-en.png
 *.mp4
 *.mkv
 *.h264

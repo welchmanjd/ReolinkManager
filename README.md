@@ -4,6 +4,10 @@
 
 Reolinkカメラの静止画、ライブ映像、SDカードの録画、機器設定をLAN内で確認する、Windows用の非公式ビューアーです。Reolink社による提供・運営ではありません。カメラの設定や録画ファイルは読み取り専用です。
 
+![Reolink Managerのメイン画面。3台のカメラの静止画とSDカードの録画一覧](docs/screenshots/reolink-manager-ja.png)
+
+*サンプルのカメラ画像と録画一覧を表示した画面です。*
+
 ## 準備
 
 1. Windows版の .NET 10 SDK、Python 3.14、64ビット版 VLC をインストールします。FFmpegとFFprobeを含むWindows版FFmpegを、プロジェクト直下の `ffmpeg-*/bin` に展開します。
