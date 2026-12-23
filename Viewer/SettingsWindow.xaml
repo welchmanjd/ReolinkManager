@@ -21,6 +21,9 @@
       <Label Content="{ui:UiText '項目を検索'}" Target="{Binding ElementName=SearchBox}" VerticalAlignment="Center"/>
       <CheckBox Name="HideMinor" DockPanel.Dock="Right" IsChecked="True" Checked="ShowMinorRows" Unchecked="ShowMinorRows"
                 VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="14,0,0,0" Visibility="Collapsed"/>
+      <CheckBox Name="MainOnly" DockPanel.Dock="Right" Checked="ShowMinorRows" Unchecked="ShowMinorRows" Content="{ui:UiText '主要な項目だけ表示'}"
+                VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="14,0,0,0"
+                ToolTip="{ui:UiText '外すと、読み取ったすべての項目を表示します（カメラには再接続しません）'}"/>
       <TextBox Name="SearchBox" TextChanged="FilterSettings" Padding="6,3" VerticalContentAlignment="Center"
                AutomationProperties.Name="{ui:UiText '項目を検索'}"/>
     </DockPanel>

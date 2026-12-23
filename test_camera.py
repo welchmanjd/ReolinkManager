@@ -1,5 +1,8 @@
 """Local-only regression tests. These never read the user's login file."""
+import asyncio
+from contextlib import asynccontextmanager, nullcontext
 import json
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 import subprocess
@@ -225,7 +228,7 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         (self.root / 'camera3.uid').write_text('X'*16)
         with patch.object(camera, 'Host') as host, patch.object(camera, 'BaichuanUdpConnection') as udp, \
                 patch.dict(camera.CAMERAS, camera3=spec), \
-                patch.object(camera, 'credentials', return_value=('sample', 'dummy')):
+                patch.object(camera, 'credentials', return_value=('sample', 'dummy')), patch('sys.stderr'):
             fake = host.return_value
             fake.uid = 'X'*16
             fake.logout = AsyncMock()
@@ -251,11 +254,118 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
             fake.baichuan._connect_if_needed.side_effect = TimeoutError()
             udp.return_value.connection_open = True
             udp.return_value.close = AsyncMock()
-            with self.assertRaises(camera.BatteryUnavailable):
+            with self.assertRaises(camera.BatteryUnavailable), patch.object(camera, 'WAKE_LIMIT', 0), \
+                    patch('builtins.print'):
                 async with camera.camera('camera3'):
                     self.fail()
             fake.baichuan.login.assert_not_called()
             udp.return_value.close.assert_awaited_once()
+
+    async def test_snapshot_action_updates_only_the_still_picture(self):
+        with patch('sys.argv', ['camera.py', 'snapshot', '--camera', 'camera1']), patch('builtins.print') as out, \
+                patch.object(camera, 'camera') as connect, patch.object(camera, 'snapshot', new_callable=AsyncMock) as still, \
+                patch.object(camera, 'recordings', new_callable=AsyncMock) as clips, \
+                patch.object(camera, 'describe', new_callable=AsyncMock) as details:
+            connect.return_value.__aenter__ = AsyncMock(return_value=('client', {}))
+            connect.return_value.__aexit__ = AsyncMock(return_value=False)
+            still.return_value = {'width': 1}
+            self.assertEqual(await camera.main(), 0)
+            still.assert_awaited_once()
+            clips.assert_not_called()
+            details.assert_not_called()
+            self.assertEqual(json.loads(out.call_args.args[0]), {'camera1': {'errors': {}, 'snapshot': {'width': 1}}})
+
+    async def test_sleeping_battery_camera_is_tried_again_and_reports_each_stage(self):
+        clock = [0.0]
+        attempts = []
+
+        async def connect():
+            attempts.append(clock[0])
+            clock[0] += camera.WAKE_ATTEMPT
+            if len(attempts) < 4:
+                raise camera.ReolinkConnectionError('no answer')
+
+        async def pause(seconds):
+            clock[0] += seconds
+
+        bc = SimpleNamespace(_connect_if_needed=connect)
+        with patch.object(camera, 'monotonic', lambda: clock[0]), patch.object(camera.asyncio, 'sleep', pause), \
+                patch('sys.stderr') as err:
+            await camera.wake(bc)
+        stages = [c.args[0] for c in err.write.call_args_list if c.args[0].startswith('@')]
+        self.assertEqual(stages, ['@connecting', '@waiting', '@waiting', '@waiting', '@connected'])
+        self.assertEqual(attempts, [0, 14, 28, 42])
+
+    async def test_battery_camera_is_tried_until_the_wake_limit(self):
+        # An attempt ends after 12 s, or after 10 s when reolink_aio gives up first. The last attempt is shorter.
+        for library_limit, last_start in ((60, 112), (10, 119)):
+            clock = [0.0]
+            attempts = []
+            limits = []
+
+            def timeout(seconds):
+                limits.append(seconds)
+                return nullcontext()
+
+            async def connect():
+                attempts.append(clock[0])
+                clock[0] += min(limits[-1], library_limit)
+                raise TimeoutError()
+
+            async def pause(seconds):
+                clock[0] += seconds
+
+            with self.subTest(library_limit), patch.object(camera, 'monotonic', lambda: clock[0]), \
+                    patch.object(camera.asyncio, 'sleep', pause), patch.object(camera.asyncio, 'timeout', timeout), \
+                    patch('sys.stderr'):
+                with self.assertRaises(camera.BatteryUnavailable):
+                    await camera.wake(SimpleNamespace(_connect_if_needed=connect))
+                self.assertEqual(clock[0], camera.WAKE_LIMIT)
+                self.assertEqual(attempts[-1], last_start)
+
+    async def test_closing_the_viewer_window_cancels_the_reading_and_leaves_the_camera(self):
+        for action in ('settings', 'wifi-scan'):
+            for waking in (True, False):
+                left = []
+                reached = asyncio.Event()
+
+                async def hang(*_):
+                    reached.set()
+                    await asyncio.Event().wait()
+
+                @asynccontextmanager
+                async def connect(_):
+                    try:
+                        if waking:
+                            await hang()
+                        yield 'client', {}
+                    finally:
+                        left.append(True)
+
+                read_end, write_end = os.pipe()
+                read = os.read
+                with self.subTest(action=action, waking=waking), patch.object(camera, 'camera', connect), \
+                        patch.object(camera, 'read_settings', hang), patch.object(camera, 'scan_battery_wifi', hang), \
+                        patch.object(camera.os, 'read', lambda _, size: read(read_end, size)), \
+                        patch('sys.argv', ['camera.py', action, '--camera', 'camera3', '--watch']):
+                    task = asyncio.create_task(camera.main())
+                    await asyncio.wait_for(reached.wait(), 5)
+                    self.assertFalse(task.done())
+                    os.close(write_end)
+                    self.assertEqual(await asyncio.wait_for(task, 5), 2)
+                    self.assertEqual(left, [True])
+                os.close(read_end)
+
+    async def test_port_in_use_is_not_retried(self):
+        error = camera.ReolinkConnectionError('busy')
+        error.__cause__ = OSError(10048, 'in use')
+        error.__cause__.winerror = 10048
+
+        async def connect():
+            raise error
+
+        with patch('sys.stderr'), self.assertRaises(OSError):
+            await camera.wake(SimpleNamespace(_connect_if_needed=connect))
 
     async def test_wrong_device_logs_out(self):
         with patch.object(camera, 'Host') as host, \

@@ -9,11 +9,29 @@
         <TextBlock x:Name="Title" DockPanel.Dock="Left" FontSize="17" FontWeight="Bold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
         <TextBlock x:Name="Caption" Margin="8,0,0,0" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
       </DockPanel>
-      <Grid Grid.Row="1" Background="#0C1B22" ClipToBounds="True">
+      <Grid Grid.Row="1" x:Name="Screen" Background="#0C1B22" ClipToBounds="True" Cursor="Hand"
+            MouseLeftButtonUp="OpenLiveWindow" ContextMenuOpening="PrepareMenu">
+        <Grid.ContextMenu>
+          <ContextMenu>
+            <MenuItem x:Name="MenuLive" Click="OpenLiveWindow"/>
+            <Separator/>
+            <MenuItem x:Name="MenuOpen" Header="{ui:UiText '静止画を開く'}" Click="OpenSnapshot"/>
+            <MenuItem x:Name="MenuUpdate" Header="{ui:UiText '静止画を更新'}" Click="UpdateFromMenu"/>
+            <Separator/>
+            <MenuItem x:Name="MenuInfo" Header="{ui:UiText '機器情報'}" Click="OpenSettings"/>
+          </ContextMenu>
+        </Grid.ContextMenu>
         <Image x:Name="Preview" Stretch="Uniform" RenderOptions.BitmapScalingMode="LowQuality"/>
         <TextBlock x:Name="Hint" Foreground="#D6E7E9" VerticalAlignment="Center" HorizontalAlignment="Center" FontSize="13"/>
         <Border x:Name="Badge" Background="#DC142F3D" CornerRadius="5" Margin="10" Padding="9,4" VerticalAlignment="Top" HorizontalAlignment="Left">
-          <TextBlock Name="State" FontSize="12" Foreground="White" FontWeight="SemiBold" TextWrapping="Wrap"/>
+          <DockPanel>
+            <!-- Turns while the app is waiting for a camera. The elapsed seconds in the text show it is not stuck. -->
+            <Ellipse x:Name="Spinner" DockPanel.Dock="Left" Width="12" Height="12" Margin="0,1,7,0" VerticalAlignment="Top"
+                     Stroke="White" StrokeThickness="2" StrokeDashArray="5 3" RenderTransformOrigin="0.5,0.5" Visibility="Collapsed">
+              <Ellipse.RenderTransform><RotateTransform x:Name="SpinnerTurn"/></Ellipse.RenderTransform>
+            </Ellipse>
+            <TextBlock Name="State" FontSize="12" Foreground="White" FontWeight="SemiBold" TextWrapping="Wrap"/>
+          </DockPanel>
         </Border>
         <Border x:Name="Untested" Background="#FFF1D6" CornerRadius="5" Margin="10" Padding="8,4" VerticalAlignment="Top" HorizontalAlignment="Right">
           <TextBlock Text="{ui:UiText '動作未確認'}" FontSize="12" FontWeight="SemiBold" Foreground="#7A4B00"/>
@@ -24,10 +42,10 @@
         <TextBlock x:Name="ClipCount" DockPanel.Dock="Right" Foreground="{StaticResource Accent}" FontSize="12" VerticalAlignment="Center"/>
       </DockPanel>
       <Grid Grid.Row="3" Margin="10,1,10,10">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="1.3*"/><ColumnDefinition Width=".75*"/><ColumnDefinition Width=".75*"/><ColumnDefinition Width="1.15*"/></Grid.ColumnDefinitions>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="1.2*"/><ColumnDefinition Width="1.2*"/><ColumnDefinition Width=".9*"/><ColumnDefinition Width="1.1*"/></Grid.ColumnDefinitions>
         <Button x:Name="Open" Click="OpenSnapshot" Padding="3,5" Content="{ui:UiText '静止画を開く'}" FontSize="12"/>
-        <Button x:Name="Update" Grid.Column="1" Margin="6,0" Padding="3,5" Content="{ui:UiText '更新'}" FontSize="12" ToolTip="{ui:UiText 'このカメラの静止画・録画一覧・機器情報を更新'}"/>
-        <Button x:Name="SettingsButton" Grid.Column="2" Margin="0,0,6,0" Click="OpenSettings" Padding="3,5" Content="{ui:UiText '設定'}" FontSize="12" ToolTip="{ui:UiText 'カメラの設定を読み取る'}"/>
+        <Button x:Name="Update" Grid.Column="1" Margin="6,0" Padding="3,5" Content="{ui:UiText '静止画を更新'}" FontSize="12"/>
+        <Button x:Name="SettingsButton" Grid.Column="2" Margin="0,0,6,0" Click="OpenSettings" Padding="3,5" Content="{ui:UiText '機器情報'}" FontSize="12" ToolTip="{ui:UiText 'カメラの機器情報と設定を読み取る（変更はしません）'}"/>
         <Button x:Name="PlayButton" Grid.Column="3" Padding="3,5" Content="{ui:UiText '▶ ライブ'}" Background="{StaticResource Accent}" Foreground="White" FontSize="12"/>
       </Grid>
     </Grid>

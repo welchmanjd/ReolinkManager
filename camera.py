@@ -31,6 +31,10 @@ LOCAL = ROOT / '.local'
 # Models tested with this program, and whether each one runs on a battery. Keep in step with CameraService.cs.
 SUPPORTED_MODELS = {'RLC-810WA': False, 'Argus 3 Ultra': True}
 BATTERY_PORT = 48217  # PC side only. Each further battery camera uses the next port.
+# A sleeping battery camera can take a long time to answer: 6 s and 52 s were measured on the same camera.
+WAKE_LIMIT = 120  # seconds of trying before giving up
+WAKE_ATTEMPT = 12  # seconds for one connection attempt
+WAKE_PAUSE = 2  # seconds between attempts
 
 
 @dataclass(frozen=True)
@@ -142,6 +146,39 @@ def credentials(key):
         raise CredentialsFormatError from None
 
 
+def report(stage):
+    """Tell the viewer how far a battery connection got: connecting, waiting or connected.
+
+    Connected means that the camera answered. The login and the check of its name and model come after that.
+    These lines start with @, so the viewer can tell them from the error code, which comes last.
+    """
+    print(f'@{stage}', file=sys.stderr, flush=True)
+
+
+async def wake(bc):
+    """Connect to a battery camera, trying again until it wakes up or WAKE_LIMIT runs out."""
+    report('connecting')
+    started = monotonic()
+    left = WAKE_LIMIT
+    while True:
+        try:
+            async with asyncio.timeout(min(WAKE_ATTEMPT, left)):
+                await bc._connect_if_needed()
+            report('connected')
+            return
+        except (ReolinkConnectionError, TimeoutError) as exc:
+            if getattr(exc.__cause__, 'winerror', 0) == 10048:
+                raise exc.__cause__
+            left = WAKE_LIMIT - (monotonic() - started)
+            if left < 1:
+                raise BatteryUnavailable from None
+        report('waiting')
+        # Near the limit, pause for less, so that one more short attempt uses the time that is left.
+        pause = min(WAKE_PAUSE, left / 2)
+        await asyncio.sleep(pause)
+        left -= pause
+
+
 def error_code(exc):
     if isinstance(exc, CameraConfigError):
         return 'camera_config'
@@ -183,13 +220,7 @@ async def camera(key):
             # local one so the Windows inbound rule can be very narrow.
             bc._connection = BaichuanUdpConnection(
                 spec.ip, spec.port, bc._push_callback, bc._close_callback, uid=client.uid)
-            try:
-                async with asyncio.timeout(12):
-                    await bc._connect_if_needed()
-            except (ReolinkConnectionError, TimeoutError) as exc:
-                if getattr(exc.__cause__, 'winerror', 0) == 10048:
-                    raise exc.__cause__
-                raise BatteryUnavailable from None
+            await wake(bc)
         async with asyncio.timeout(13):
             await bc.login()
             info = await bc.get_info()
@@ -951,6 +982,19 @@ async def fetch_clip(client, start, end, profile, path):
             await process.wait()
 
 
+def cancel_when_closed():
+    """Cancel the current task when the viewer closes standard input, so the camera is still logged out."""
+    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+
+    def on_close():
+        with suppress(OSError, RuntimeError):
+            os.read(0, 1)
+            loop.call_soon_threadsafe(task.cancel)
+
+    threading.Thread(target=on_close, daemon=True).start()
+
+
 async def playback(args):
     if not args.camera or not re.fullmatch('[a-f0-9]{32}', args.ticket or ''):
         raise ClipUnavailable
@@ -961,15 +1005,7 @@ async def playback(args):
     if path.exists():
         raise FileExistsError
     if args.watch:
-        task = asyncio.current_task()
-        loop = asyncio.get_running_loop()
-
-        def on_close():
-            with suppress(OSError, RuntimeError):
-                os.read(0, 1)
-                loop.call_soon_threadsafe(task.cancel)
-
-        threading.Thread(target=on_close, daemon=True).start()
+        cancel_when_closed()
     try:
         async with camera(args.camera) as (client, _), asyncio.timeout(180):
             await fetch_clip(client, start, end, args.profile, path)
@@ -990,6 +1026,21 @@ async def inspect_camera(key):
             except Exception as e:
                 result['errors'][label] = error_code(e)
     save_local(folder / 'summary.json', json.dumps(result, indent=2).encode())
+    return result
+
+
+async def still_only(key):
+    """Update only the still picture. A wired camera's card uses this.
+
+    A battery camera's card updates everything at once instead, because waking it again later costs time and battery.
+    """
+    result = {'errors': {}}
+    async with camera(key) as (client, _):
+        try:
+            async with asyncio.timeout(40):
+                result['snapshot'] = await snapshot(client, ROOT / 'output' / key)
+        except Exception as e:
+            result['errors']['snapshot'] = error_code(e)
     return result
 
 
@@ -1105,7 +1156,8 @@ async def start_decoder(codec, size):
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['info', 'refresh', 'check', 'view', 'playback', 'history', 'calendar', 'settings', 'wifi-scan'])
+    parser.add_argument('action', choices=['info', 'refresh', 'snapshot', 'check', 'view', 'playback', 'history', 'calendar',
+                                           'settings', 'wifi-scan'])
     parser.add_argument('--camera', choices=list(CAMERAS))
     parser.add_argument('--profile', choices=['main', 'sub'], default='sub')
     parser.add_argument('--start', type=int)
@@ -1122,6 +1174,8 @@ async def main():
             parser.error('calendar requires the first day of a non-future month')
         if args.action == 'wifi-scan' and not CAMERAS[args.camera].battery:
             parser.error('wifi-scan is available for battery cameras')
+        if args.watch:
+            cancel_when_closed()
         try:
             async with camera(args.camera) as (client, info):
                 if args.action == 'calendar':
@@ -1132,6 +1186,8 @@ async def main():
                     result = await read_settings(client, info, CAMERAS[args.camera])
                 print(json.dumps(result), flush=True)
             return 0
+        except asyncio.CancelledError:
+            return 2
         except Exception as e:
             print(error_code(e), file=sys.stderr)
             return 1
@@ -1139,7 +1195,8 @@ async def main():
         if not args.camera or args.date is None or args.date > datetime.now(JST).date():
             parser.error('history requires a camera and a non-future date')
         try:
-            async with asyncio.timeout(55), camera(args.camera) as (client, _):
+            # The time limit starts after the camera is connected, because waking it can take long.
+            async with camera(args.camera) as (client, _), asyncio.timeout(55):
                 await recordings(client, ROOT / 'output' / args.camera, day=args.date)
             return 0
         except Exception as e:
@@ -1163,6 +1220,8 @@ async def main():
         except Exception as e:
             print(error_code(e), file=sys.stderr)
             return 1
+    if args.action == 'snapshot' and not args.camera:
+        parser.error('snapshot requires --camera')
     failed = False
     for key in [args.camera] if args.camera else [k for k, spec in CAMERAS.items() if not spec.battery]:
         try:
@@ -1172,6 +1231,9 @@ async def main():
                 failed |= bool(result['errors'])
             elif args.action == 'check':
                 result = await check_live(key, args.profile)
+            elif args.action == 'snapshot':
+                result = await still_only(key)
+                failed |= bool(result['errors'])
             else:
                 result = await inspect_camera(key)
                 failed |= bool(result['errors'])

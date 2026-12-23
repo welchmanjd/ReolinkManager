@@ -117,7 +117,7 @@ public partial class App : Application
                 var view = new SettingsWindow(camera);
                 camera.ApplySettingsSignal(settings);
                 view.ShowSettings(settings);
-                view.HideMinor.IsChecked = false;
+                view.HideMinor.IsChecked = view.MainOnly.IsChecked = false;
                 bool identity = new[] { "model", "hardware", "firmware" }.All(settings.Values.ContainsKey);
                 bool schedule = settings.Values.ContainsKey("schedule") && settings.Values.ContainsKey("overwrite_mode");
                 bool expanded = new[] { "uid", "build", "image_flip", "image_mirror", "ntp_enabled", "push_interval",
@@ -138,17 +138,17 @@ public partial class App : Application
                 string scanDetails = "";
                 if (camera.IsBattery)
                 {
-                    success &= settings.Values.ContainsKey("battery") && camera.Signal.Text.Contains("Wi-Fi ")
-                        && camera.Signal.Text.Contains(Ui.English ? "Battery " : "電池 ") && !camera.Signal.Text.Contains("-10 dBm");
+                    success &= settings.Values.ContainsKey("battery") && camera.SignalLine.Contains("Wi-Fi ")
+                        && camera.SignalLine.Contains(Ui.English ? "Battery " : "電池 ") && !camera.SignalLine.Contains("-10 dBm");
                     success &= settings.Uninterpreted?.GetValueOrDefault("battery") is { } battery
                         && battery.ContainsKey("voltage") && battery.ContainsKey("current");
                     var scan = await camera.ScanWifi();
                     view.ShowWifiScan(scan);
                     success &= !string.IsNullOrEmpty(scan.Ssid) && scan.Range != null
-                        && (camera.Signal.Text.Contains("dBm") && !camera.Signal.Text.Contains("-10 dBm"));
+                        && (camera.SignalLine.Contains("dBm") && !camera.SignalLine.Contains("-10 dBm"));
                     scanDetails = $", scan candidates={scan.Count}, range={scan.MinDbm}…{scan.MaxDbm} dBm";
                 }
-                string header = camera.IsBattery ? $" [{camera.Signal.Text}]" : "";
+                string header = camera.IsBattery ? $" [{camera.SignalLine}]" : "";
                 return (success, Text: $"{camera.Key}: identity={identity}, schedule={schedule}, expanded={expanded}, filter={filter}, columns={columns}, values={settings.Values.Count}, unexplained={diagnosticCount}, rows={rows}{header}{scanDetails}, issues={string.Join(", ", settings.Errors.Keys)}");
             }
             catch (Exception e)

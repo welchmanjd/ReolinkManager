@@ -13,6 +13,8 @@ internal record Clip(DateTimeOffset Start, DateTimeOffset End, long Seconds, lon
     public DateOnly? RecordingDay { get; set; }
     public string Length => TimeSpan.FromSeconds(Seconds).ToString(@"hh\:mm\:ss");
     public string Size => $"{Bytes / 1_000_000d:0.0} MB";
+    // The list shows only the file's own name. The whole path on the SD card is in its tooltip.
+    public string FileName => File[(File.LastIndexOf('/') + 1)..];
 }
 
 internal record RecordingIndex(DateTimeOffset End, Clip[] Clips);
@@ -43,6 +45,60 @@ internal static class CameraService
     // Models tested with this program, and whether each one runs on a battery. Keep in step with camera.py.
     internal static readonly Dictionary<string, bool> SupportedModels = new() { ["RLC-810WA"] = false, ["Argus 3 Ultra"] = true };
     internal static readonly CameraInfo[] Cameras = LoadCameras();
+    // Keep in step with WAKE_LIMIT in camera.py. The viewer waits a little longer, so camera.py reports first.
+    internal const int WakeSeconds = 120;
+    private static readonly TimeSpan WakeAllowance = TimeSpan.FromSeconds(WakeSeconds + 20);
+
+    private static bool IsBattery(string key) => Cameras.Any(c => c.Key == key && c.Battery);
+
+    /// <summary>Reads camera.py's error output. A line that starts with @ reports how far a battery connection
+    /// got (connecting, waiting, connected). Connected means that the camera answered, before the login.
+    /// Any other line is the error code.</summary>
+    private sealed class Progress
+    {
+        private readonly List<string> _lines = [];
+        private readonly TaskCompletionSource _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Task _reading;
+        internal Task Connected => _connected.Task;
+
+        internal Progress(Process process, Action<string>? stage) => _reading = Read(process, stage);
+
+        private async Task Read(Process process, Action<string>? stage)
+        {
+            try
+            {
+                while (await process.StandardError.ReadLineAsync() is string line)
+                {
+                    if (line.StartsWith('@'))
+                    {
+                        var name = line[1..].Trim();
+                        if (name == "connected") _connected.TrySetResult();
+                        stage?.Invoke(name);
+                    }
+                    else if (line.Trim().Length > 0) lock (_lines) _lines.Add(line.Trim());
+                }
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { }
+        }
+
+        internal async Task<string> Error()
+        {
+            try { await _reading.WaitAsync(TimeSpan.FromSeconds(4)); }
+            catch (TimeoutException) { }
+            lock (_lines) return _lines.LastOrDefault() ?? "";
+        }
+
+        /// <summary>Until a battery camera is connected, allow time to wake it. After that, the action's own limit applies.</summary>
+        internal void Limit(CancellationTokenSource deadline, bool battery, TimeSpan afterConnect)
+        {
+            deadline.CancelAfter(battery ? WakeAllowance : afterConnect);
+            if (battery) Connected.ContinueWith(_ =>
+            {
+                try { deadline.CancelAfter(afterConnect); }
+                catch (ObjectDisposedException) { }
+            }, TaskScheduler.Default);
+        }
+    }
 
     private static CameraInfo[] LoadCameras()
     {
@@ -111,7 +167,7 @@ internal static class CameraService
         "wrong_device" => Ui.T("機種またはカメラ名が一致しません"),
         "missing_uid" => Ui.T("電池式カメラのUIDファイルを確認してください"),
         "busy" => Ui.T("電池式カメラへの別の接続を終了してください"),
-        "battery_unavailable" => Ui.T("電池式カメラから応答なし。Wi-Fiと受信許可を確認してください"),
+        "battery_unavailable" => Ui.T("120秒待ちましたが、電池式カメラから応答がありませんでした。しばらくしてから、もう一度試してください"),
         "connection" => Ui.T("カメラに接続できません"),
         "timeout" => Ui.T("応答がありません"),
         "ClipUnavailable" => Ui.T("録画を取得できません。一覧を更新するか、別の画質をお試しください。"),
@@ -120,7 +176,8 @@ internal static class CameraService
         _ => Ui.T("取得できませんでした")
     };
 
-    internal static async Task<string> Download(Clip clip, bool main, Action<int> progress, CancellationToken token)
+    internal static async Task<string> Download(Clip clip, bool main, Action<int> progress, CancellationToken token,
+        Action<string>? stage = null)
     {
         string ticket = Guid.NewGuid().ToString("N");
         string path = Path.Combine(Root, ".local", "playback", ticket + ".mp4");
@@ -129,11 +186,11 @@ internal static class CameraService
             "--end", clip.End.ToUnixTimeSeconds().ToString()];
         if (clip.RecordingDay is DateOnly day) arguments = [.. arguments, "--date", DayKey(day)];
         using var process = Start("playback", clip.Key, arguments);
+        var watch = new Progress(process, stage);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(215));
+        watch.Limit(deadline, IsBattery(clip.Key), TimeSpan.FromSeconds(215));
         try
         {
-            var error = process.StandardError.ReadToEndAsync();
             using var registration = deadline.Token.Register(() => {
                 try { process.StandardInput.Close(); } catch (IOException) { }
             });
@@ -143,7 +200,7 @@ internal static class CameraService
             deadline.Token.ThrowIfCancellationRequested();
             if (process.ExitCode != 0 || !File.Exists(path))
             {
-                var code = (await error).Trim();
+                var code = await watch.Error();
                 throw new PlaybackDownloadException(code, FriendlyError(code));
             }
             return path;
@@ -161,43 +218,45 @@ internal static class CameraService
     internal static RecordingCalendar? CachedCalendar(string key) =>
         Load<RecordingCalendar>(Path.Combine(Root, "output", key), "recording-days.json");
 
-    internal static Task<RecordingCalendar> SearchCalendar(string key, DateOnly start, CancellationToken token) =>
-        ReadResult<RecordingCalendar>("calendar", key, token, "--date", DayKey(start));
+    internal static Task<RecordingCalendar> SearchCalendar(string key, DateOnly start, CancellationToken token, Action<string>? stage = null) =>
+        ReadResult<RecordingCalendar>("calendar", key, token, stage, "--date", DayKey(start));
 
-    internal static Task<DeviceSettings> ReadSettings(string key, CancellationToken token) =>
-        ReadResult<DeviceSettings>("settings", key, token);
+    internal static Task<DeviceSettings> ReadSettings(string key, CancellationToken token, Action<string>? stage = null) =>
+        ReadResult<DeviceSettings>("settings", key, token, stage);
 
-    internal static Task<WifiScan> ScanWifi(string key, CancellationToken token) =>
-        ReadResult<WifiScan>("wifi-scan", key, token);
+    internal static Task<WifiScan> ScanWifi(string key, CancellationToken token, Action<string>? stage = null) =>
+        ReadResult<WifiScan>("wifi-scan", key, token, stage);
 
-    private static async Task<T> ReadResult<T>(string action, string key, CancellationToken token, params string[] args) where T : class
+    private static async Task<T> ReadResult<T>(string action, string key, CancellationToken token, Action<string>? stage,
+        params string[] args) where T : class
     {
-        using var process = Start(action, key, args);
+        // With --watch, camera.py logs out of the camera and ends when its standard input is closed.
+        using var process = Start(action, key, ["--watch", .. args]);
+        var watch = new Progress(process, stage);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(105));
+        watch.Limit(deadline, IsBattery(key), TimeSpan.FromSeconds(105));
         try
         {
             var output = process.StandardOutput.ReadToEndAsync(deadline.Token);
-            var error = process.StandardError.ReadToEndAsync(deadline.Token);
             await process.WaitForExitAsync(deadline.Token);
-            if (process.ExitCode != 0) throw new InvalidDataException(FriendlyError((await error).Trim()));
+            if (process.ExitCode != 0) throw new InvalidDataException(FriendlyError(await watch.Error()));
             return JsonSerializer.Deserialize<T>(await output, Defaults)
                 ?? throw new InvalidDataException(Ui.T("取得結果を読み込めませんでした"));
         }
         finally { await CloseAsync(process); }
     }
 
-    internal static async Task<Clip[]> SearchDay(string key, DateOnly day, CancellationToken token)
+    internal static async Task<Clip[]> SearchDay(string key, DateOnly day, CancellationToken token, Action<string>? stage = null)
     {
         string date = DayKey(day);
         using var process = Start("history", key, "--date", date);
+        var watch = new Progress(process, stage);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(75));
+        watch.Limit(deadline, IsBattery(key), TimeSpan.FromSeconds(75));
         try
         {
-            var error = process.StandardError.ReadToEndAsync(deadline.Token);
             await process.WaitForExitAsync(deadline.Token);
-            if (process.ExitCode != 0) throw new InvalidDataException(FriendlyError((await error).Trim()));
+            if (process.ExitCode != 0) throw new InvalidDataException(FriendlyError(await watch.Error()));
             var index = Load<RecordingIndex>(Path.Combine(Root, "output", key), $"recordings-{date}.json");
             return index?.Clips ?? throw new InvalidDataException(Ui.T("検索結果を読み込めませんでした"));
         }
@@ -219,11 +278,13 @@ internal static class CameraService
         }
     }
 
-    internal static async Task<string?> Refresh(string key, CancellationToken token)
+    /// <summary>stillOnly updates only the snapshot. Otherwise the snapshot, recordings and details are all updated.</summary>
+    internal static async Task<string?> Refresh(string key, CancellationToken token, Action<string>? stage = null, bool stillOnly = false)
     {
-        using var process = Start("refresh", key);
+        using var process = Start(stillOnly ? "snapshot" : "refresh", key);
+        var watch = new Progress(process, stage);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromMinutes(3));
+        watch.Limit(deadline, IsBattery(key), TimeSpan.FromMinutes(3));
         try
         {
             var text = await process.StandardOutput.ReadToEndAsync(deadline.Token);
@@ -243,26 +304,29 @@ internal static class CameraService
 
     internal static (int Width, int Height) FrameSize(bool battery) => battery ? (896, 512) : (640, 360);
 
-    internal static async Task<string?> Play(CameraInfo camera, Action<byte[]> onFrame, CancellationToken token)
+    internal static async Task<string?> Play(CameraInfo camera, Action<byte[]> onFrame, CancellationToken token,
+        Action<string>? stage = null)
     {
         using var process = Start("view", camera.Key);
+        var watch = new Progress(process, stage);
         var (width, height) = FrameSize(camera.Battery);
         var frame = new byte[width * height * 3];
+        var gap = TimeSpan.FromSeconds(camera.Battery ? 35 : 20);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        watch.Limit(deadline, camera.Battery, gap);
         try
         {
             while (!token.IsCancellationRequested)
             {
-                deadline.CancelAfter(TimeSpan.FromSeconds(camera.Battery ? 35 : 20));
                 await process.StandardOutput.BaseStream.ReadExactlyAsync(frame, deadline.Token).ConfigureAwait(false);
+                deadline.CancelAfter(gap);
                 // Wait until the UI has copied this frame before reusing its buffer.
                 if (!token.IsCancellationRequested) onFrame(frame);
             }
         }
         catch (EndOfStreamException)
         {
-            var code = await process.StandardError.ReadToEndAsync(deadline.Token);
-            return FriendlyError(code.Trim());
+            return FriendlyError(await watch.Error());
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return Ui.T("ライブ映像の応答がありません"); }
         finally { await CloseAsync(process); }

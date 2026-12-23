@@ -178,7 +178,31 @@ Wi-Fiの接続モード|Wi-Fi mode
 電池の動作モード|Battery mode
 電池の電圧|Battery voltage
 電池の電流|Battery current
-電池式カメラから応答なし。Wi-Fiと受信許可を確認してください|The battery camera did not respond. Check Wi-Fi and the inbound firewall rule.
+120秒待ちましたが、電池式カメラから応答がありませんでした。しばらくしてから、もう一度試してください|Waited 120 seconds, but the battery camera did not respond. Try again later.
+接続を開始しています（{0}秒）|Connecting ({0} s)
+接続中・省電力モードからの復帰を待っています（{0}秒）|Connecting: waiting for the camera to wake from power saving ({0} s)
+カメラが応答しました。取得しています…|The camera answered. Getting data…
+カメラが応答しました。映像を待っています…|The camera answered. Waiting for video…
+カメラが応答しました。録画日を調べています…|The camera answered. Checking recording days…
+カメラが応答しました。機器情報を読み取っています…|The camera answered. Reading device information…
+カメラが応答しました。電波強度を確認しています…|The camera answered. Checking signal strength…
+カメラが応答しました。録画を検索しています…|The camera answered. Searching recordings…
+カメラが応答しました。録画を読み込んでいます…|The camera answered. Loading the recording…
+静止画を更新|Update image
+静止画を更新中…|Updating image…
+このカメラの静止画を更新|Update this camera's snapshot
+静止画・録画一覧・機器情報をまとめて更新（電池式カメラは、起こす回数を減らすため）|Update the snapshot, recordings, and details together (a battery camera is woken as few times as possible)
+カメラの機器情報と設定を読み取る（変更はしません）|Read the camera's details and settings (nothing is changed)
+大きいライブ画面を表示|Show the large live window
+3分ライブを大きく開く|Open the 3-minute live view large
+ライブを大きく開く|Open the live view large
+{0}　ライブ|{0}  Live
+クリックで3分ライブを大きく表示。右クリックでメニュー|Click for a large 3-minute live view. Right-click for more
+クリックでライブを大きく表示。右クリックでメニュー|Click for a large live view. Right-click for more
+主要な項目だけ表示|Show main items only
+元のパスをコピー|Copy the path on the SD card
+右上の更新ボタンで録画一覧を取得できます。|Use the refresh button at the top right to load recordings.
+外すと、読み取ったすべての項目を表示します（カメラには再接続しません）|Clear to show every value already read (the camera is not contacted again)
 電波強度を確認しています…|Checking the Wi-Fi signal…
 電池式カメラのUIDファイルを確認してください|Check the battery camera UID file
 電池式カメラのライブは3分で自動停止|Battery camera live view stops after 3 minutes
@@ -202,8 +226,6 @@ Wi-Fiの接続モード|Wi-Fi mode
 首振りによる追尾（推定）|Tracking by pan and tilt (inferred)
 高画質のキーフレーム間隔の上限|High-quality maximum key frame interval
 高画質のキーフレーム間隔の下限|High-quality minimum key frame interval
-＋5秒|+5 s
-−5秒|−5 s
 ■　ライブ停止|■ Stop live
 ■ 停止|■ Stop
 ▶　2台ライブ|▶ Live: 2
@@ -353,13 +375,13 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 音声ノイズ低減|Audio noise reduction
 音声ノイズ低減のレベル|Audio noise reduction level
 音声を録音（高画質）|Record audio (high-quality stream)
-下の「更新」で静止画と録画一覧を取得|Select Refresh to load a snapshot and recordings
+下の「静止画を更新」で取得|Select Update image to load
 可|Yes
 火|Tue
 画像付きプッシュ通知|Image push notifications
 画面表示|Display
 基本サービス|Basic service
-機器情報|Device information
+機器情報|Device info
 機種またはカメラ名が一致しません|The camera model or name did not match
 逆光補正|Backlight compensation
 逆光補正の設定値|Backlight compensation level
@@ -506,7 +528,7 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 録画日を取得すると、ここから選べます|Find recording dates to select one here
 録画日を取得できませんでした|Could not find recording dates
 録画日を取得中…|Finding recording dates…
-{0} の更新に失敗しました。前回のデータが表示される場合があります。|Refresh failed for {0}. Previously cached data may still be visible.
+{0}の更新に失敗しました。前回のデータが表示される場合があります。|Refresh failed for {0}. Previously cached data may still be visible.
 　残り {0}:{1:D2}|  {0}:{1:D2} left
 {0} 秒遅れ|{0} s behind
 {0} {1:N0}件|{0}: {1:N0} recordings
@@ -541,9 +563,12 @@ Wi-Fi {0}　電池 {1}|Wi-Fi {0}  Battery {1}
 機器の設定値 {0}|Device value {0}
 週 {0} / 168 時間|{0} / 168 hours/week
 静止画   {0:MM/dd HH:mm:ss}|Snapshot   {0:MM/dd HH:mm:ss}
+前回の静止画   {0:MM/dd HH:mm:ss}|Previous snapshot   {0:MM/dd HH:mm:ss}
+{0}（{1:MM/dd HH:mm}）|{0} ({1:MM/dd HH:mm})
 読み取り専用　取得 {0:yyyy/MM/dd HH:mm:ss}|Read-only · Read at {0:yyyy/MM/dd HH:mm:ss}
 未取得 {0}か月|{0} months unavailable
 録画 {0} 件|{0} recordings
+録画 {0} 件（前回）|{0} recordings (previous)
 録画がある日 {0:N0}日|{0:N0} days with recordings
 右下|Bottom right
 上中央|Top center

@@ -22,7 +22,11 @@
       </DockPanel>
     </Border>
     <Grid Grid.Row="1" Background="#071015">
-      <v:VideoView Name="Screen" Visibility="Hidden"/>
+      <v:VideoView Name="Screen" Visibility="Hidden">
+        <!-- The video itself does not pass clicks to the window. This almost clear layer above it does.
+             Click: pause or resume. It has no tooltip, because a tooltip would cover the video. -->
+        <Border Background="#01000000" MouseLeftButtonDown="VideoClicked"/>
+      </v:VideoView>
       <StackPanel Name="Message" VerticalAlignment="Center" HorizontalAlignment="Center">
         <TextBlock Name="Notice" HorizontalAlignment="Center" FontSize="15" TextWrapping="Wrap" MaxWidth="560"/>
         <ProgressBar Name="Loading" Width="275" Height="4" Foreground="#49DBBB" Background="#2A424E" BorderThickness="0" Margin="0,18,0,0"/>
@@ -38,9 +42,7 @@
         </DockPanel>
         <DockPanel Margin="0,11,0,0" LastChildFill="False">
           <StackPanel Name="Controls" Orientation="Horizontal">
-            <Button Content="{ui:UiText '−5秒'}" Click="Skip" Tag="-5000"/>
-            <Button Name="Pause" Content="{ui:UiText '一時停止'}" Background="#49DBBB" Width="98" Margin="7,0" Click="Toggle"/>
-            <Button Content="{ui:UiText '＋5秒'}" Click="Skip" Tag="5000"/>
+            <Button Name="Pause" Content="{ui:UiText '一時停止'}" Background="#49DBBB" Width="98" Click="Toggle"/>
           </StackPanel>
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
             <TextBlock Text="{ui:UiText '速度'}" VerticalAlignment="Center" Margin="0,0,5,0"/>

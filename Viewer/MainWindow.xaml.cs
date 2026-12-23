@@ -83,7 +83,7 @@ public partial class MainWindow : Window
         if (errors.Length != 0)
         {
             var names = string.Join(", ", errors);
-            Status.Text = Ui.F($"{names} の更新に失敗しました。前回のデータが表示される場合があります。");
+            Status.Text = Ui.F($"{names}の更新に失敗しました。前回のデータが表示される場合があります。");
         }
         Display();
     }
@@ -109,7 +109,7 @@ public partial class MainWindow : Window
         if (_historyDate == null)
         {
             HistoryStatus.Text = "";
-            Empty.Text = selected.Any(c => c.IndexTime == null) ? Ui.T("カメラの「更新」で録画一覧を取得できます。")
+            Empty.Text = selected.Any(c => c.IndexTime == null) ? Ui.T("右上の更新ボタンで録画一覧を取得できます。")
                 : Ui.T("直近24時間に録画はありません。前の録画は日付を選んで検索できます。");
         }
         else
@@ -246,6 +246,34 @@ public partial class MainWindow : Window
         if (sender is DataGridRow { Item: Clip clip }) OpenRecording(clip);
     }
 
+    private void PlayClicked(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: Clip clip })
+        {
+            e.Handled = true;
+            Table.SelectedItem = clip;
+            OpenRecording(clip);
+        }
+    }
+
+    // A right click acts on the row that was clicked, so select it first.
+    private void SelectRow(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is DataGridRow row) row.IsSelected = true;
+    }
+
+    private void PlaySelected(object sender, RoutedEventArgs e)
+    {
+        if (Table.SelectedItem is Clip clip) OpenRecording(clip);
+    }
+
+    private void CopyPath(object sender, RoutedEventArgs e)
+    {
+        if (Table.SelectedItem is not Clip clip) return;
+        try { Clipboard.SetText(clip.File); }
+        catch (System.Runtime.InteropServices.ExternalException) { }
+    }
+
     private void RecordingKey(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter && Table.SelectedItem is Clip clip)
@@ -294,7 +322,8 @@ public partial class MainWindow : Window
 
     internal async Task VerifyLiveAsync(bool withBattery)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(65));
+        // Waking a sleeping battery camera can take up to CameraService.WakeSeconds.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(65 + CameraService.WakeSeconds));
         if (Cameras.Any(c => !c.IsBattery) && Group.Any(c => c.IsBattery)) throw new InvalidOperationException("Unexpected battery wake");
         IncludeBattery.IsChecked = withBattery;
         Sync();

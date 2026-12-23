@@ -24,6 +24,7 @@ public partial class PlayerWindow : Window
     private long _resume;
     private long? _videoStarting;
     private bool _allowFallback, _autoSwitched;
+    private long _stepTarget, _steppedAt;
     internal Task Finished { get; private set; } = Task.CompletedTask;
 
     public PlayerWindow()
@@ -34,6 +35,7 @@ public partial class PlayerWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            if (_camera != null) _camera.Changed -= ShowWake;
             _request?.Cancel();
             ReleaseClip();
             _engine?.Dispose();
@@ -42,7 +44,9 @@ public partial class PlayerWindow : Window
 
     internal void OpenClip(CameraPanel camera, Clip clip)
     {
+        if (_camera != null) _camera.Changed -= ShowWake;
         _camera = camera;
+        camera.Changed += ShowWake;
         _clip = clip;
         Heading.Text = Title = Ui.F($"{clip.Location}　SDカード録画");
         Stamp.Text = $"{clip.Start:yyyy/MM/dd  HH:mm:ss}  –  {clip.End:HH:mm:ss}";
@@ -95,6 +99,13 @@ public partial class PlayerWindow : Window
         SetTime(resume, _clip.Seconds * 1000);
         _request = new CancellationTokenSource();
         Finished = FetchAsync(Finished, _request, _camera, _clip, main);
+    }
+
+    // While the battery camera is being woken, show the seconds waited instead of the plain loading message.
+    private void ShowWake()
+    {
+        if (Message.Visibility == Visibility.Visible && Loading.Visibility == Visibility.Visible && Loading.IsIndeterminate)
+            Notice.Text = _camera.WakeText ?? LoadingText();
     }
 
     private string LoadingText(int? percent = null)
@@ -225,7 +236,7 @@ public partial class PlayerWindow : Window
             NoSound.Visibility = hasAudio ? Visibility.Collapsed : Visibility.Visible;
         }
         Pause.Content = state == VLCState.Playing ? Ui.T("一時停止") : Ui.T("再生");
-        if (!Seek.IsMouseCaptureWithin) SetTime(_player.Time, _player.Length);
+        if (!Seek.IsMouseCaptureWithin && !JustStepped) SetTime(_player.Time, _player.Length);
     }
 
     private static string Clock(long ms) => TimeSpan.FromMilliseconds(Math.Max(0, ms)).ToString(@"mm\:ss");
@@ -269,8 +280,41 @@ public partial class PlayerWindow : Window
         else _player.SetPause(_player.IsPlaying);
     }
 
-    private void Skip(object sender, RoutedEventArgs e) =>
-        Jump((long)Seek.Value + int.Parse((string)((FrameworkElement)sender).Tag));
+    private void VideoClicked(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        // The clickable layer lives in its own small window above the video. Keep the keys working in this one.
+        Activate();
+        // Every click pauses or resumes at once, so the picture stops where the user clicked.
+        // A double click does nothing more: it was too easy to set off by accident.
+        Toggle(this, new RoutedEventArgs());
+    }
+
+    // F maximizes the window, as its maximize button does, so the title bar and the seek bar stay in view.
+    private void SwitchMaximized() =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    // The player reports its new time a little after a jump, so for a moment the next arrow key counts from the last target.
+    private bool JustStepped => _steppedAt != 0 && Stopwatch.GetElapsedTime(_steppedAt) < TimeSpan.FromMilliseconds(700);
+
+    // The arrow keys move one second, because the part worth watching in a recording is often only about ten seconds long.
+    private void Step(long ms)
+    {
+        if (_player == null || !Controls.IsEnabled) return;
+        long from = _ended ? (long)Seek.Maximum : JustStepped ? _stepTarget : _player.Time;
+        _stepTarget = Math.Clamp(from + ms, 0, (long)Seek.Maximum - 1);
+        _steppedAt = Stopwatch.GetTimestamp();
+        Jump(_stepTarget);
+        SetTime(_stepTarget, (long)Seek.Maximum);
+    }
+
+    // The period key shows the next frame and leaves the video paused. LibVLC 3 can step forward only.
+    private void NextFrame()
+    {
+        if (_player == null || !Controls.IsEnabled || _ended) return;
+        _steppedAt = 0;
+        _player.NextFrame();
+    }
 
     private void ChangeSound(object sender, RoutedEventArgs e)
     {
@@ -321,9 +365,11 @@ public partial class PlayerWindow : Window
         switch (e.Key)
         {
             case Key.Escape: Close(); break;
+            case Key.F: SwitchMaximized(); break;
             case Key.Space: Toggle(sender, e); break;
-            case Key.Left: Jump((long)Seek.Value - 5000); break;
-            case Key.Right: Jump((long)Seek.Value + 5000); break;
+            case Key.Left: Step(-1000); break;
+            case Key.Right: Step(1000); break;
+            case Key.OemPeriod: NextFrame(); break;
             default: return;
         }
         e.Handled = true;
@@ -368,10 +414,10 @@ public partial class PlayerWindow : Window
                 if (owner.Table.ItemContainerGenerator.ContainerFromItem(clip) is not System.Windows.Controls.DataGridRow row)
                     throw new InvalidOperationException("Row unavailable");
                 row.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
-                    { RoutedEvent = PreviewMouseLeftButtonUpEvent });
+                    { RoutedEvent = Control.MouseDoubleClickEvent });
                 if (!p.IsVisible || p._clip != clip || !p._main || !p._allowFallback)
-                    throw new InvalidOperationException("Row click did not request 4K first");
-                log.WriteLine($"{camera.Key} row click requested 4K first");
+                    throw new InvalidOperationException("Row double click did not request 4K first");
+                log.WriteLine($"{camera.Key} row double click requested 4K first");
                 await VerifyCurrent();
                 if (priorityStart != null)
                 {

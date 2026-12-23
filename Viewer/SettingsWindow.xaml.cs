@@ -9,21 +9,40 @@ namespace ReolinkManager;
 public partial class SettingsWindow : Window
 {
     private readonly CameraPanel _camera;
-    private sealed record SettingRow(string Group, string Original, string Label, string Value, string Editable, bool Minor);
+    private sealed record SettingRow(string Group, string Original, string Label, string Value, string Editable, bool Minor, bool Main);
+    // The values people check most often. The window shows only these at first.
+    private static readonly HashSet<string> MainKeys = ["name", "model", "firmware", "signal", "battery", "battery_state", "sd_capacity", "sd_free"];
     private DeviceSettings? _settings;
     private WifiScan? _lastScan;
+    private bool _reading, _scanning;
+    private readonly CancellationTokenSource _closed = new();
 
     internal SettingsWindow(CameraPanel camera)
     {
         _camera = camera;
         InitializeComponent();
         Heading.Text = Ui.F($"{camera.Label}の機器情報と設定");
+        MainOnly.IsChecked = true;
         if (!camera.IsTested)
         {
             Untested.Visibility = Visibility.Visible;
             Untested.Text = Ui.F($"動作未確認の機種です。動作を確認した機種は {CameraPanel.TestedModels} です。");
         }
         if (camera.IsBattery) ScanButton.Visibility = Visibility.Visible;
+        camera.Changed += ShowWake;
+        Closed += (_, _) =>
+        {
+            camera.Changed -= ShowWake;
+            // Stop what this window started. Otherwise the camera stays in use after the window is gone.
+            _closed.Cancel();
+        };
+    }
+
+    // While the battery camera is being woken, show the seconds waited, so the window does not look stuck.
+    private void ShowWake()
+    {
+        if (_reading) Status.Text = _camera.WakeText ?? Ui.T("設定を取得しています…");
+        if (_scanning) WifiStatus.Text = _camera.WakeText ?? Ui.T("電波強度を確認しています…");
     }
 
     private async void Read(object sender, RoutedEventArgs e)
@@ -31,18 +50,21 @@ public partial class SettingsWindow : Window
         if (!ReloadButton.IsEnabled) return;
         ReloadButton.IsEnabled = ScanButton.IsEnabled = false;
         Status.Text = Ui.T("設定を取得しています…");
+        _reading = true;
         try
         {
-            var settings = await _camera.ReadSettings();
+            var settings = await _camera.ReadSettings(_closed.Token);
+            _reading = false;
             _camera.ApplySettingsSignal(settings);
             ShowSettings(settings);
         }
         catch (Exception error)
         {
+            _reading = false;
             Status.Text = error is InvalidDataException ? error.Message : Ui.T("カメラの設定を取得できませんでした");
             SettingsTable.ItemsSource = null;
         }
-        finally { ReloadButton.IsEnabled = ScanButton.IsEnabled = true; }
+        finally { _reading = false; ReloadButton.IsEnabled = ScanButton.IsEnabled = true; }
     }
 
     private async void Scan(object sender, RoutedEventArgs e)
@@ -50,12 +72,19 @@ public partial class SettingsWindow : Window
         ReloadButton.IsEnabled = ScanButton.IsEnabled = false;
         WifiStatus.Visibility = Visibility.Visible;
         WifiStatus.Text = Ui.T("電波強度を確認しています…");
-        try { ShowWifiScan(await _camera.ScanWifi()); }
+        _scanning = true;
+        try
+        {
+            var scan = await _camera.ScanWifi(_closed.Token);
+            _scanning = false;
+            ShowWifiScan(scan);
+        }
         catch (Exception error)
         {
+            _scanning = false;
             WifiStatus.Text = error is InvalidDataException ? error.Message : Ui.T("電波強度を確認できませんでした");
         }
-        finally { ReloadButton.IsEnabled = ScanButton.IsEnabled = true; }
+        finally { _scanning = false; ReloadButton.IsEnabled = ScanButton.IsEnabled = true; }
     }
 
     internal void ShowWifiScan(WifiScan scan)
@@ -95,8 +124,10 @@ public partial class SettingsWindow : Window
     private void ApplyFilter(ListCollectionView view)
     {
         string query = SearchBox.Text.Trim();
-        bool hideMinor = HideMinor.IsChecked == true;
-        view.Filter = query.Length == 0 && !hideMinor ? null : item => item is SettingRow row && !(hideMinor && row.Minor) && (
+        bool hideMinor = HideMinor.IsChecked == true, mainOnly = MainOnly.IsChecked == true;
+        // Showing all fields again uses the values already read. The camera is not asked again.
+        view.Filter = query.Length == 0 && !hideMinor && !mainOnly ? null : item => item is SettingRow row
+            && !(hideMinor && row.Minor) && !(mainOnly && !row.Main) && (
             query.Length == 0 || row.Group.Contains(query, StringComparison.CurrentCultureIgnoreCase)
             || row.Original.Contains(query, StringComparison.CurrentCultureIgnoreCase)
             || row.Label.Contains(query, StringComparison.CurrentCultureIgnoreCase)
@@ -113,8 +144,8 @@ public partial class SettingsWindow : Window
         // Firmware also reports values for functions that the camera lacks. Never show them as real settings.
         string Mark(string key) => settings.Assessment?.Template.Contains(key) == true ? Ui.T("［ひな形］")
             : settings.Assessment?.Invalid.Contains(key) == true ? Ui.T("［無効な値］") : "";
-        void Row(string original, string label, string value, char editable, bool minor = false) => rows.Add(new SettingRow(
-            group, original, label, value, editable switch { '+' => Ui.T("可"), '-' => Ui.T("否"), _ => Ui.T("不明") }, minor));
+        void Row(string original, string label, string value, char editable, bool minor = false, bool main = false) => rows.Add(new SettingRow(
+            group, original, label, value, editable switch { '+' => Ui.T("可"), '-' => Ui.T("否"), _ => Ui.T("不明") }, minor, main));
         void Add(string key, string label, string unit = "", Func<int, string>? number = null,
             (string On, string Off)? onOff = null, string? missing = null)
         {
@@ -134,7 +165,8 @@ public partial class SettingsWindow : Window
             }
             var field = SettingFields.Get(key);
             string mark = value == missing ? "" : Mark(key);
-            Row(field.Original, label, value + mark, mark.Length > 0 ? '-' : value == missing && field.Editable == '+' ? '?' : field.Editable, mark.Length > 0);
+            Row(field.Original, label, value + mark, mark.Length > 0 ? '-' : value == missing && field.Editable == '+' ? '?' : field.Editable, mark.Length > 0,
+                MainKeys.Contains(key));
         }
         void AddUninterpreted(string key)
         {
@@ -249,7 +281,7 @@ public partial class SettingsWindow : Window
             1 => Ui.T("自動"), 4 => Ui.T("2.4 GHzのみ"), _ => Ui.F($"機器の設定値 {value}")
         });
         if (_lastScan?.ConnectedDbm is >= -127 and < 0 and not -10 && _lastScan.CheckedAt >= settings.CheckedAt)
-            Row("WifiSignal.signal / NetInfo.signal", Ui.T("Wi-Fi電波強度"), $"{_lastScan.ConnectedDbm} dBm", '-');
+            Row("WifiSignal.signal / NetInfo.signal", Ui.T("Wi-Fi電波強度"), $"{_lastScan.ConnectedDbm} dBm", '-', main: true);
         else Add("signal", Ui.T("Wi-Fi電波強度"), number: value => CameraService.SignalText(_camera.IsBattery, value));
         if (_lastScan is { } scan)
             Row("Wifi.udidList.udid.signal", Ui.T("周辺にある同じ名前の電波"), scan.Range ?? Ui.T("なし"), '-');

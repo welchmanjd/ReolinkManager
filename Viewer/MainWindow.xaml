@@ -78,11 +78,18 @@
                   BorderThickness="0" HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E9EFF1"
                   RowHeight="32" ColumnHeaderHeight="30" Background="White" Foreground="{StaticResource Ink}" FontSize="13" SelectionMode="Single">
           <DataGrid.RowStyle>
+            <!-- A click selects a recording. ▶, a double click or Enter plays it, so a stray click does not wake a battery camera. -->
             <Style TargetType="DataGridRow">
-              <Setter Property="Cursor" Value="Hand"/>
-              <EventSetter Event="PreviewMouseLeftButtonUp" Handler="RecordingClick" HandledEventsToo="True"/>
+              <EventSetter Event="MouseDoubleClick" Handler="RecordingClick"/>
+              <EventSetter Event="PreviewMouseRightButtonDown" Handler="SelectRow"/>
             </Style>
           </DataGrid.RowStyle>
+          <DataGrid.ContextMenu>
+            <ContextMenu>
+              <MenuItem Header="{ui:UiText '録画を再生'}" Click="PlaySelected"/>
+              <MenuItem Header="{ui:UiText '元のパスをコピー'}" Click="CopyPath"/>
+            </ContextMenu>
+          </DataGrid.ContextMenu>
           <DataGrid.Resources>
             <Style TargetType="DataGridColumnHeader">
               <Setter Property="Background" Value="#F0F5F6"/>
@@ -104,7 +111,8 @@
           <DataGrid.Columns>
             <DataGridTemplateColumn Header="{ui:UiText '再生'}" Width="52">
               <DataGridTemplateColumn.CellTemplate>
-                <DataTemplate><TextBlock Text="▶" HorizontalAlignment="Center" ToolTip="{ui:UiText '録画を再生'}"/></DataTemplate>
+                <DataTemplate><TextBlock Text="▶" HorizontalAlignment="Center" Cursor="Hand" Padding="8,4" Background="Transparent"
+                                         ToolTip="{ui:UiText '録画を再生'}" MouseLeftButtonUp="PlayClicked"/></DataTemplate>
               </DataGridTemplateColumn.CellTemplate>
             </DataGridTemplateColumn>
             <DataGridTextColumn Header="{ui:UiText 'カメラ'}" Binding="{Binding Location}" Width="94"/>
@@ -112,7 +120,7 @@
             <DataGridTextColumn Header="{ui:UiText '録画終了'}" Binding="{Binding End, StringFormat=HH:mm:ss}" Width="103"/>
             <DataGridTextColumn Header="{ui:UiText '長さ'}" Binding="{Binding Length}" SortMemberPath="Seconds" Width="87"/>
             <DataGridTextColumn Header="{ui:UiText 'サイズ'}" Binding="{Binding Size}" SortMemberPath="Bytes" Width="104"/>
-            <DataGridTextColumn Header="{ui:UiText 'ファイル名'}" Binding="{Binding File}" Width="*">
+            <DataGridTextColumn Header="{ui:UiText 'ファイル名'}" Binding="{Binding FileName}" SortMemberPath="File" Width="*">
               <DataGridTextColumn.ElementStyle>
                 <Style TargetType="TextBlock">
                   <Setter Property="ToolTip" Value="{Binding File}"/>
