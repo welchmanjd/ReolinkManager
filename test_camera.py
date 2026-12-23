@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, nullcontext
 import json
 import os
 from datetime import datetime, timedelta
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import camera
 import extra_settings
+from reolink_aio.baichuan.util import calc_crc, decrypt_udp_baichuan, encrypt_udp_baichuan
 from xml.etree import ElementTree as ET
 
 
@@ -226,7 +228,7 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
     async def test_battery_camera_local_udp(self):
         spec = camera.CameraSpec('192.0.2.17', 'Camera 3', 'Argus 3 Ultra', battery=True, port=48218)
         (self.root / 'camera3.uid').write_text('X'*16)
-        with patch.object(camera, 'Host') as host, patch.object(camera, 'BaichuanUdpConnection') as udp, \
+        with patch.object(camera, 'Host') as host, patch.object(camera, 'UidConnection') as udp, \
                 patch.dict(camera.CAMERAS, camera3=spec), \
                 patch.object(camera, 'credentials', return_value=('sample', 'dummy')), patch('sys.stderr'):
             fake = host.return_value
@@ -235,8 +237,10 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
             fake.baichuan = AsyncMock()
             fake.baichuan.get_info.return_value = {'type': 'Argus 3 Ultra', 'name': 'Camera 3'}
             udp.return_value.connection_open = False
+            udp.return_value.address = '192.0.2.99'
             async with camera.camera('camera3') as (client, _):
                 self.assertIs(client, fake)
+            self.assertEqual(camera.known_address('camera3', spec), '192.0.2.99')
             self.assertEqual(udp.call_args.args[:2], (spec.ip, 48218))
             self.assertEqual(host.call_args.kwargs['uid'], 'X'*16)
             self.assertEqual(host.call_args.kwargs['bc_connection'], camera.ConnectionEnum.udp)
@@ -245,7 +249,7 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
             fake.logout.assert_awaited_once()
 
     async def test_battery_camera_timeout_does_not_submit_credentials(self):
-        with patch.object(camera, 'Host') as host, patch.object(camera, 'BaichuanUdpConnection') as udp, \
+        with patch.object(camera, 'Host') as host, patch.object(camera, 'UidConnection') as udp, \
                 patch.object(camera, 'credentials', return_value=('sample', 'dummy')), \
                 patch.object(camera, 'battery_uid', return_value='X'*16):
             fake = host.return_value
@@ -366,6 +370,210 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
 
         with patch('sys.stderr'), self.assertRaises(OSError):
             await camera.wake(SimpleNamespace(_connect_if_needed=connect))
+
+    @asynccontextmanager
+    async def wired(self, places, spec=SPECS['camera1']):
+        """Stand-ins for the cameras at each address: (name, UID) or an exception for the login."""
+        logins = []
+
+        def host(address, *_, **__):
+            place = places.get(address, camera.ReolinkConnectionError('nothing there'))
+            client = SimpleNamespace(uid='unknown', logout=AsyncMock(), baichuan=AsyncMock())
+
+            async def login():
+                logins.append(address)
+                if isinstance(place, Exception):
+                    raise place
+
+            async def get_uid():
+                client.uid = place[1]
+
+            client.baichuan.login = login
+            client.baichuan.get_uid = get_uid
+            if not isinstance(place, Exception):
+                client.baichuan.get_info.return_value = {'type': 'RLC-810WA', 'name': place[0]}
+            return client
+
+        with patch.object(camera, 'Host', host), patch.object(camera, 'credentials', return_value=('sample', 'dummy')), \
+                patch.object(camera, 'find_by_uid', new_callable=AsyncMock) as find, \
+                patch.dict(camera.CAMERAS, camera1=spec):
+            find.return_value = None
+            yield logins, find
+
+    async def test_wired_camera_saves_its_uid_and_is_found_after_its_address_changed(self):
+        uid = 'A' * 16
+        async with self.wired({'192.0.2.10': ('Camera 1', uid)}) as (logins, find):
+            async with camera.camera('camera1'):
+                pass
+            find.assert_not_called()
+            self.assertEqual((self.root / 'camera1.uid').read_text(), uid)
+            self.assertFalse((self.root / 'camera1.address').exists())
+        async with self.wired({'192.0.2.99': ('Camera 1', uid)}) as (logins, find):
+            find.return_value = '192.0.2.99'
+            for _ in range(2):  # The second connection goes straight to the new address.
+                async with camera.camera('camera1'):
+                    pass
+            find.assert_awaited_once_with(uid, '192.0.2.10')
+            self.assertEqual(logins, ['192.0.2.10', '192.0.2.99', '192.0.2.99'])
+        corrected = camera.CameraSpec('192.0.2.50', 'Camera 1', 'RLC-810WA')
+        async with self.wired({'192.0.2.50': ('Camera 1', uid)}, corrected) as (logins, find):
+            async with camera.camera('camera1'):  # A corrected cameras.json takes precedence.
+                pass
+            self.assertEqual(logins, ['192.0.2.50'])
+
+    async def test_cameras_of_the_same_model_that_swapped_addresses_are_told_apart(self):
+        (self.root / 'camera1.uid').write_text('A' * 16)
+        unnamed = camera.CameraSpec('192.0.2.10', model='RLC-810WA')
+        places = {'192.0.2.10': ('Camera 2', 'B' * 16), '192.0.2.11': ('Camera 1', 'A' * 16)}
+        async with self.wired(places, unnamed) as (logins, find):
+            find.return_value = '192.0.2.11'
+            async with camera.camera('camera1') as (client, _):
+                self.assertEqual(client.uid, 'A' * 16)
+            find.return_value = None
+            (self.root / 'camera1.address').unlink()
+            with self.assertRaises(camera.WrongDevice):
+                async with camera.camera('camera1'):
+                    self.fail()
+
+    async def test_search_result_needs_the_uid_and_a_failure_at_the_same_address_is_not_repeated(self):
+        (self.root / 'camera1.uid').write_text('A' * 16)
+        async with self.wired({'192.0.2.99': ('Camera 1', 'unknown')}) as (logins, find):
+            find.return_value = '192.0.2.99'
+            with self.assertRaises(camera.UidUnconfirmed):
+                async with camera.camera('camera1'):
+                    self.fail()
+            self.assertFalse((self.root / 'camera1.address').exists())
+        async with self.wired({'192.0.2.10': camera.CredentialsInvalidError('refused')}) as (logins, find):
+            find.return_value = '192.0.2.10'
+            with self.assertRaises(camera.CredentialsInvalidError):
+                async with camera.camera('camera1'):
+                    self.fail()
+            self.assertEqual(logins, ['192.0.2.10'])  # The password is not sent a second time.
+
+    async def test_camera_that_does_not_tell_its_uid_still_connects(self):
+        async with self.wired({'192.0.2.10': ('Camera 1', 'unknown')}) as (logins, find):
+            async with camera.camera('camera1'):
+                pass
+            self.assertFalse((self.root / 'camera1.uid').exists())
+
+    async def test_camera_that_no_longer_tells_its_uid_needs_the_search_to_confirm_it(self):
+        (self.root / 'camera1.uid').write_text('A' * 16)
+        unnamed = camera.CameraSpec('192.0.2.10', model='RLC-810WA')
+        async with self.wired({'192.0.2.10': ('Camera 2', 'unknown')}, unnamed) as (logins, find):
+            with self.assertRaises(camera.UidUnconfirmed) as caught:
+                async with camera.camera('camera1'):
+                    self.fail()
+            self.assertEqual(camera.error_code(caught.exception), 'timeout')
+            self.assertEqual(logins, ['192.0.2.10'])
+            find.return_value = '192.0.2.10'
+            async with camera.camera('camera1'):
+                pass
+            find.assert_awaited_with('A' * 16, '192.0.2.10')
+
+    async def test_an_error_while_reading_does_not_start_a_search(self):
+        (self.root / 'camera1.uid').write_text('A' * 16)
+        async with self.wired({'192.0.2.10': ('Camera 1', 'A' * 16)}) as (logins, find):
+            with self.assertRaises(TimeoutError):
+                async with camera.camera('camera1'):
+                    raise TimeoutError
+            find.assert_not_called()
+
+    def test_damaged_address_file_is_ignored(self):
+        spec = SPECS['camera1']
+        for text in ('', '[]', '{}', '{"configured": "192.0.2.10", "found": "elsewhere"}', '{"configured": "192.0.2.10"}'):
+            (self.root / 'camera1.address').write_text(text)
+            self.assertEqual(camera.known_address('camera1', spec), spec.ip)
+
+    async def test_greeting_reaches_every_address_and_continues_with_the_one_that_answers(self):
+        """A stand-in camera on this PC. It answers from another port, as the real ones do."""
+        uid = 'A' * 16
+        greetings = []
+
+        class Camera(asyncio.DatagramProtocol):
+            def datagram_received(self, data, sender):
+                number = int.from_bytes(data[12:16], 'little')
+                greeting = ET.fromstring(decrypt_udp_baichuan(data[20:], number))
+                greetings.append(greeting[0].tag)
+                if greeting.findtext('C2D_C/uid') != uid:
+                    return
+                body = f"<P2P><D2C_C_R><rsp>0</rsp><cid>{greeting.findtext('C2D_C/cid')}</cid><did>7</did></D2C_C_R></P2P>"
+                payload = encrypt_udp_baichuan(body, number)
+                answering.sendto(data[:4] + len(payload).to_bytes(4, 'little') + data[8:16] + calc_crc(payload) + payload, sender)
+
+        loop = asyncio.get_running_loop()
+        listening, _ = await loop.create_datagram_endpoint(Camera, local_addr=('127.0.0.1', 0))
+        answering, _ = await loop.create_datagram_endpoint(Camera, local_addr=('127.0.0.1', 0))
+        try:
+            with patch.object(camera, 'EVERYONE', '127.0.0.1'), \
+                    patch.object(camera.udp, 'UDP_CONNECT_PORT', listening.get_extra_info('sockname')[1]):
+                self.assertEqual(await camera.find_by_uid(uid, '127.0.0.2'), '127.0.0.1')
+                with patch.object(camera, 'SEARCH_LIMIT', 0.7):
+                    self.assertIsNone(await camera.find_by_uid('B' * 16, '127.0.0.2'))
+        finally:
+            listening.close()
+            answering.close()
+        self.assertGreaterEqual(greetings.count('C2D_C'), 3)  # The greeting is repeated until something answers.
+        self.assertEqual(greetings.count('C2D_DISC'), 1)
+
+    async def test_battery_camera_that_misses_the_broadcast_is_greeted_at_every_address(self):
+        for sweep in (False, True):
+            connection = camera.UidConnection('192.0.2.17', uid='A' * 16)
+            connection.sweep = sweep
+            sent = set()
+            connection._transport = SimpleNamespace(sendto=lambda data, target: sent.add(target))
+            with patch.object(camera, 'SWEEP_FIRST', 0), patch.object(camera.udp, 'UDP_CON_RESEND_INTERVAL', 0.01), \
+                    patch.object(camera, 'pc_networks', return_value={IPv4Network('192.0.2.0/24')}), \
+                    self.assertRaises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await connection._resend_udp_con(b'greeting', 1)
+            self.assertIn(('192.0.2.17', 2015), sent)
+            self.assertIn(('192.0.2.255', 2015), sent)
+            self.assertEqual(('192.0.2.99', 2015) in sent, sweep)
+
+    async def test_search_covers_the_network_that_windows_reports(self):
+        home, moved, vpn = map(IPv4Network, ('192.0.2.0/24', '198.51.100.0/24', '10.8.0.0/16'))
+        cases = [  # networks of the PC, last known address, number of other addresses greeted, broadcast address
+            ({home}, '192.0.2.17', 253, '192.0.2.255'),
+            ({moved}, '192.0.2.17', 254, '198.51.100.255'),  # The router was replaced: the first part changed too.
+            ({IPv4Network('192.168.10.0/23')}, '192.168.11.17', 509, '192.168.11.255'),
+            ({IPv4Network('192.0.2.128/25')}, '192.0.2.142', 125, '192.0.2.255'),
+            ({home, vpn}, '192.0.2.17', 253, '192.0.2.255'),
+            ({moved, vpn}, '192.0.2.17', 0, None),  # Not clear which one is the home network.
+            ({vpn}, '10.8.0.17', 0, '10.8.255.255'),  # Too large.
+            (set(), '192.0.2.17', 0, None)]
+        for networks, address, count, broadcast in cases:
+            connection = camera.UidConnection(address, uid='A' * 16)
+            connection.sweep = True
+            sent = set()
+            connection._transport = SimpleNamespace(sendto=lambda data, target: sent.add(target[0]))
+            with self.subTest(networks=networks), patch.object(camera, 'pc_networks', return_value=set(networks)), \
+                    patch.object(camera, 'SWEEP_FIRST', 0), patch.object(camera.udp, 'UDP_CON_RESEND_INTERVAL', 0.01), \
+                    self.assertRaises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await connection._resend_udp_con(b'greeting', 1)
+            others = sent - {'255.255.255.255', address, broadcast}
+            self.assertEqual(len(others), count)
+            self.assertLessEqual({'255.255.255.255', address, broadcast} - {None}, sent)
+            self.assertTrue(all(any(IPv4Address(o) in n and IPv4Address(broadcast) in n for n in networks) for o in others))
+
+    def test_networks_of_this_pc_are_readable(self):
+        for network in camera.pc_networks():
+            self.assertLessEqual(network.prefixlen, 30)
+            self.assertFalse(network.is_loopback)
+
+    async def test_search_survives_a_refusal_from_the_old_address_and_closes_at_once(self):
+        """Another device can have the old address by now, and refuse the greeting."""
+        with patch.object(camera, 'EVERYONE', '127.0.0.1'), patch.object(camera.udp, 'UDP_CONNECT_PORT', 9):
+            connection = camera.UidConnection('127.0.0.2', uid='A' * 16)
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(0.7):
+                    await connection.connect()
+            transport = connection._transport
+            self.assertIsNotNone(transport._read_fut)  # Still receiving.
+            async with asyncio.timeout(1):
+                await connection.close()
+            await asyncio.sleep(0)
+            self.assertEqual(transport._sock, None)
 
     async def test_wrong_device_logs_out(self):
         with patch.object(camera, 'Host') as host, \

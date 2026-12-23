@@ -1,15 +1,18 @@
 """Local, read-only client for the Reolink cameras listed in .local/cameras.json."""
 import argparse
 import asyncio
+import ctypes
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from ipaddress import IPv4Address, AddressValueError
+from ipaddress import IPv4Address, IPv4Interface, AddressValueError
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
+from socket import AF_INET, IPPROTO_UDP
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
@@ -18,9 +21,8 @@ from time import monotonic
 from xml.etree import ElementTree as ET
 
 from reolink_aio.api import Host, ConnectionEnum
-from reolink_aio.baichuan import xmls
+from reolink_aio.baichuan import udp_protocol as udp, xmls
 from reolink_aio.baichuan.media_decoder import MediaStream
-from reolink_aio.baichuan.udp_protocol import BaichuanUdpConnection
 from reolink_aio.exceptions import CredentialsInvalidError, ReolinkConnectionError, ReolinkError
 
 ROOT = Path(__file__).resolve().parent
@@ -35,6 +37,11 @@ BATTERY_PORT = 48217  # PC side only. Each further battery camera uses the next 
 WAKE_LIMIT = 120  # seconds of trying before giving up
 WAKE_ATTEMPT = 12  # seconds for one connection attempt
 WAKE_PAUSE = 2  # seconds between attempts
+EVERYONE = '255.255.255.255'  # the broadcast address: every device on the home network
+WIRED_PORT = 2018  # Wired cameras answer the UDP greeting on this port, battery cameras on 2015.
+SWEEP_FIRST, SWEEP_EVERY = 3, 6  # seconds until a battery camera is also greeted at every address, and between rounds
+SWEEP_LARGEST = 1024  # addresses. A larger network is not greeted one address at a time.
+SEARCH_LIMIT = 5  # seconds of looking for a wired camera, which answers at once
 
 
 @dataclass(frozen=True)
@@ -93,6 +100,10 @@ class WrongDevice(Exception):
     pass
 
 
+class UidUnconfirmed(TimeoutError):
+    """The camera let us in, but did not tell its UID, although it did on an earlier connection."""
+
+
 class MissingIdentity(Exception):
     pass
 
@@ -101,14 +112,42 @@ class BatteryUnavailable(Exception):
     pass
 
 
-def battery_uid(key):
+def valid_uid(value):
+    return isinstance(value, str) and re.fullmatch('[A-Z0-9]{16}', value) is not None
+
+
+def stored_uid(key):
+    """The UID in the camera's own file, or None. The program writes this file itself for a wired camera."""
     try:
         uid = (LOCAL / f'{key}.uid').read_text(encoding='utf-8-sig').strip()
     except (OSError, UnicodeError):
-        raise MissingIdentity from None
-    if not re.fullmatch('[A-Z0-9]{16}', uid):
+        return None
+    return uid if valid_uid(uid) else None
+
+
+def battery_uid(key):
+    uid = stored_uid(key)
+    if uid is None:
         raise MissingIdentity
     return uid
+
+
+def known_address(key, spec):
+    """Where the camera was last found, or its address in cameras.json. A corrected cameras.json takes precedence."""
+    try:
+        saved = json.loads((LOCAL / f'{key}.address').read_text(encoding='utf-8'))
+        if saved['configured'] == spec.ip:
+            return str(IPv4Address(saved['found']))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return spec.ip
+
+
+def remember_address(key, spec, address):
+    """Each camera has its own file, because the viewer runs this program for several cameras at once."""
+    if address != known_address(key, spec):
+        with suppress(OSError):
+            save_local(LOCAL / f'{key}.address', json.dumps({'configured': spec.ip, 'found': address}).encode())
 
 
 def stored_login(entry):
@@ -153,6 +192,152 @@ def report(stage):
     These lines start with @, so the viewer can tell them from the error code, which comes last.
     """
     print(f'@{stage}', file=sys.stderr, flush=True)
+
+
+def keep_receiving(sock):
+    """Do not let another device's 'nothing listens on this port' end the receiving.
+
+    The last known address can belong to another device by now. Its refusal would be reported as an error of this
+    socket, and asyncio on Windows then stops reading, so the camera's own answer would never arrive.
+    """
+    off, returned = ctypes.c_ulong(0), ctypes.c_ulong()
+    for option in (0x9800000C, 0x9800000F):  # SIO_UDP_CONNRESET, SIO_UDP_NETRESET
+        ctypes.windll.ws2_32.WSAIoctl(ctypes.c_size_t(sock.fileno()), ctypes.c_ulong(option), ctypes.byref(off),
+                                      ctypes.sizeof(off), None, 0, ctypes.byref(returned), None, None)
+
+
+def pc_networks():
+    """The networks this PC is on, with the sizes that Windows uses. Only reads; sends nothing."""
+    entry = 76  # bytes of INTERFACE_INFO: flags, then address, broadcast address and network mask in 24 bytes each
+    buffer, used = ctypes.create_string_buffer(entry * 64), ctypes.c_ulong()
+    with socket.socket(AF_INET, socket.SOCK_DGRAM) as probe:
+        if ctypes.windll.ws2_32.WSAIoctl(ctypes.c_size_t(probe.fileno()), ctypes.c_ulong(0x4004747F), None, 0, buffer,
+                                         len(buffer), ctypes.byref(used), None, None):  # SIO_GET_INTERFACE_LIST
+            return set()
+    networks = set()
+    for start in range(0, used.value, entry):
+        row = buffer.raw[start:start + entry]
+        with suppress(ValueError):
+            network = IPv4Interface(f'{socket.inet_ntoa(row[8:12])}/{socket.inet_ntoa(row[56:60])}').network
+            # Not the PC itself, not an adapter without a real address, and not a VPN that links only two devices.
+            if row[0] & 1 and network.prefixlen <= 30 and not (network.is_loopback or network.is_link_local or network.is_unspecified):
+                networks.add(network)
+    return networks
+
+
+def home_network(address):
+    """The network to look for a camera on: the one its last known address is in, or else the only one there is.
+
+    After the router was replaced, the last known address is in none of them. If the PC is then on several networks,
+    for example with a VPN, it is not clear which one is the home network. The answer is None.
+    """
+    networks = pc_networks()
+    around = [network for network in networks if IPv4Address(address) in network]
+    if around:
+        return max(around, key=lambda network: network.prefixlen)
+    return next(iter(networks)) if len(networks) == 1 else None
+
+
+class UidProtocol(udp.BaichuanUdpClientProtocol):
+    """Notes which address answered the greeting."""
+    answered_from = None
+
+    def datagram_received(self, data, addr):
+        greetings = [future for (cmd_id, _), future in self.receive_futures.items() if cmd_id == -1 and not future.done()]
+        super().datagram_received(data, addr)
+        if any(future.done() and not future.cancelled() and future.exception() is None for future in greetings):
+            self.answered_from = addr[0]
+
+
+class UidConnection(udp.BaichuanUdpConnection):
+    """A UDP connection to the camera with this UID, wherever it is on the home network.
+
+    The greeting goes to every device, and only the camera with the UID in it answers. The connection continues with
+    the address that answered. So it survives a new IP address. It also needs no Windows Firewall rule: Windows lets
+    the answer to a broadcast in, but not an answer to one address that comes from another port than the greeting used.
+    The last known address is greeted as well, for networks that do not pass broadcasts on.
+
+    A sleeping battery camera reacts to a greeting to its own address within about 2 seconds, but took 40 to 80 seconds
+    to notice a broadcast. If it does not answer soon, every address on the home network is therefore greeted in turn,
+    unless it is not clear which network that is, or it is very large.
+    """
+    sweep = False
+
+    async def _create_connection(self):
+        transport, protocol = await self._loop.create_datagram_endpoint(
+            lambda: UidProtocol(self._loop, self._host, self.drop_connection(), self.received_ack,
+                                self._push_callback, self._close_callback),
+            local_addr=('0.0.0.0', self._local_port), family=AF_INET, proto=IPPROTO_UDP, allow_broadcast=True)
+        self._local_port = transport.get_extra_info('sockname')[1]
+        keep_receiving(transport.get_extra_info('socket'))
+        return transport, protocol
+
+    def _greet(self, data):
+        # On a PC with several networks, such as a VPN, Windows sends EVERYONE to only one of them. The broadcast address
+        # of the home network goes to the right one.
+        network = home_network(self._host)
+        nearby = [str(network.broadcast_address)] if network else []
+        for address in dict.fromkeys((EVERYONE, *nearby, self._host)):
+            for port in (udp.UDP_CONNECT_PORT, WIRED_PORT):
+                self._transport.sendto(data, (address, port))
+
+    def _write(self, data, cmd_id=None, full_mess_id=None):
+        if self._transport is not None and data[:4].hex() == udp.MAGIC_UDP_CON and not self.udp_connected:
+            self._greet(data)
+        else:
+            super()._write(data, cmd_id, full_mess_id)
+
+    async def _resend_udp_con(self, mess, trans_id):
+        next_sweep = monotonic() + SWEEP_FIRST
+        while True:
+            await asyncio.sleep(udp.UDP_CON_RESEND_INTERVAL)
+            if self._transport is None:
+                return
+            self._greet(mess)
+            if self.sweep and monotonic() >= next_sweep:
+                next_sweep = monotonic() + SWEEP_EVERY
+                network = home_network(self._host)
+                if network and network.num_addresses <= SWEEP_LARGEST:
+                    for address in network.hosts():
+                        self._transport.sendto(mess, (str(address), udp.UDP_CONNECT_PORT))
+
+    async def connect(self):
+        await super().connect()
+        if self._protocol.answered_from:
+            self._host = self._protocol._host = self._protocol.answered_from
+
+    async def close(self):
+        """Say goodbye, and let it leave this PC before closing.
+
+        asyncio on Windows never finishes closing a UDP socket that is still sending. The port would stay in use, and
+        the library would wait 5 seconds for it.
+        """
+        if self.udp_connected:
+            goodbye = xmls.UDP_DISCONNECT_XML.format(client_id=self._protocol.client_id, host_id=self._protocol.host_id)
+            self._transport.sendto(self._construct_udp_mess(goodbye)[0], (self._host, self._port))
+            self._protocol.client_id = None  # The library does not say goodbye again.
+        if self._transport is not None:
+            await asyncio.sleep(0.05)
+        await super().close()
+
+    @property
+    def address(self):
+        return self._host
+
+
+async def find_by_uid(uid, address):
+    """Ask the home network where the camera with this UID is. Logs in to nothing. Returns None without an answer."""
+    connection = UidConnection(address, uid=uid)
+    try:
+        async with asyncio.timeout(SEARCH_LIMIT):
+            await connection.connect()
+        return connection.address
+    except (ReolinkError, OSError, TimeoutError):
+        return None
+    finally:
+        with suppress(Exception):
+            async with asyncio.timeout(3):
+                await connection.close()
 
 
 async def wake(bc):
@@ -201,6 +386,84 @@ def error_code(exc):
     return type(exc).__name__
 
 
+async def leave(client, battery):
+    with suppress(Exception):
+        async with asyncio.timeout(6):
+            bc = client.baichuan
+            await client.logout()
+            if battery and bc._connection is not None and bc._connection.connection_open:
+                await bc._connection.close()
+
+
+async def log_in(client, spec):
+    bc = client.baichuan
+    async with asyncio.timeout(13):
+        await bc.login()
+        info = await bc.get_info()
+        if (spec.model and info.get('type') != spec.model) or (spec.name and info.get('name') not in (None, '', spec.name)):
+            raise WrongDevice
+    return info
+
+
+async def open_battery(key, spec, login):
+    client = Host(spec.ip, *login, bc_only=True, bc_connection=ConnectionEnum.udp, bc_port=9000, uid=battery_uid(key))
+    bc = client.baichuan
+    try:
+        # Each battery camera has its own local port, so a second connection to the same camera is noticed.
+        bc._connection = UidConnection(known_address(key, spec), spec.port, bc._push_callback, bc._close_callback, uid=client.uid)
+        bc._connection.sweep = True
+        await wake(bc)
+        info = await log_in(client, spec)
+        remember_address(key, spec, bc._connection.address)
+        return client, info
+    except BaseException:
+        await leave(client, battery=True)
+        raise
+
+
+async def open_wired(address, spec, login, uid, confirmed=False):
+    """Log in at this address, and make sure that it is the camera with this UID.
+
+    Two cameras of the same model can swap addresses, so the UID is compared on every connection. A camera that has
+    never told its UID is accepted. One that did before has to tell it again, unless a search confirmed the address.
+    """
+    client = Host(address, *login, bc_only=True, bc_connection=ConnectionEnum.tcp, bc_port=9000)
+    try:
+        info = await log_in(client, spec)
+        with suppress(Exception):
+            async with asyncio.timeout(2):
+                await client.baichuan.get_uid()
+        actual = client.uid if valid_uid(client.uid) else None
+        if uid and actual and actual != uid:
+            raise WrongDevice
+        if uid and not actual and not confirmed:
+            raise UidUnconfirmed
+        return client, info, actual
+    except BaseException:
+        await leave(client, battery=False)
+        raise
+
+
+async def connect_wired(key, spec, login):
+    """Use the known address. Only if that fails, look for the camera by the UID saved from an earlier connection."""
+    uid, address = stored_uid(key), known_address(key, spec)
+    try:
+        client, info, actual = await open_wired(address, spec, login, uid)
+    except (ReolinkError, OSError, TimeoutError, WrongDevice) as e:
+        found = await find_by_uid(uid, address) if uid else None
+        # Only the camera with this UID answers the search. So an answer from the same address confirms that one.
+        confirmed = found == address and isinstance(e, UidUnconfirmed)
+        if found is None or found == address and not confirmed:
+            raise
+        client, info, _ = await open_wired(found, spec, login, uid, confirmed)
+        remember_address(key, spec, found)
+        return client, info
+    if uid is None and actual:
+        with suppress(OSError):
+            save_local(LOCAL / f'{key}.uid', actual.encode())
+    return client, info
+
+
 @asynccontextmanager
 async def camera(key):
     spec = CAMERAS[key]
@@ -210,29 +473,11 @@ async def camera(key):
         raise CameraConfigError from None
     if address.is_unspecified or address.is_multicast:
         raise CameraConfigError
-    transport = ConnectionEnum.udp if spec.battery else ConnectionEnum.tcp
-    options = {'uid': battery_uid(key)} if spec.battery else {}
-    client = Host(spec.ip, *credentials(key), bc_only=True, bc_connection=transport, bc_port=9000, **options)
-    bc = client.baichuan
+    client, info = await (open_battery if spec.battery else connect_wired)(key, spec, credentials(key))
     try:
-        if spec.battery:
-            # The generic UDP factory uses an ephemeral port. Bind a dedicated
-            # local one so the Windows inbound rule can be very narrow.
-            bc._connection = BaichuanUdpConnection(
-                spec.ip, spec.port, bc._push_callback, bc._close_callback, uid=client.uid)
-            await wake(bc)
-        async with asyncio.timeout(13):
-            await bc.login()
-            info = await bc.get_info()
-            if (spec.model and info.get('type') != spec.model) or (spec.name and info.get('name') not in (None, '', spec.name)):
-                raise WrongDevice
         yield client, info
     finally:
-        with suppress(Exception):
-            async with asyncio.timeout(6):
-                await client.logout()
-                if spec.battery and bc._connection is not None and bc._connection.connection_open:
-                    await bc._connection.close()
+        await leave(client, spec.battery)
 
 
 async def describe(client, info, spec):
@@ -382,7 +627,7 @@ async def read_settings(client, info, spec):
                           ('firmware', 'firmwareVersion'), ('item_number', 'itemNo'), ('serial', 'serialNumber')]:
         if value := info.get(source):
             values[field] = value
-    values['ip'] = spec.ip
+    values['ip'] = getattr(bc._connection, '_host', spec.ip)  # Where the camera answered, which can differ from cameras.json.
     for field in ('signal', 'battery', 'clock', 'clock_offset_seconds'):
         if overview.get(field) is not None:
             values[field] = overview[field]

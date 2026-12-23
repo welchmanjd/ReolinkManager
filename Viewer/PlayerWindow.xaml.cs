@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Player = LibVLCSharp.Shared.MediaPlayer;
 
@@ -13,6 +14,8 @@ namespace ReolinkManager;
 public partial class PlayerWindow : Window
 {
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(200) };
+    private readonly DispatcherTimer _waiting = new(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(250) };
+    private long _waitingSince;
     private LibVLC? _engine;
     private Player? _player;
     private Clip _clip = null!;
@@ -32,9 +35,11 @@ public partial class PlayerWindow : Window
         InitializeComponent();
         ShowPlaybackChoices();
         _timer.Tick += Tick;
+        _waiting.Tick += (_, _) => ShowWake();
         Closed += (_, _) =>
         {
             _closed = true;
+            ShowWaiting(false);
             if (_camera != null) _camera.Changed -= ShowWake;
             _request?.Cancel();
             ReleaseClip();
@@ -84,7 +89,8 @@ public partial class PlayerWindow : Window
         _autoSwitched = autoSwitched;
         _resume = resume;
         _ended = false;
-        Screen.Visibility = Visibility.Hidden;
+        ShowVideo(false);
+        ShowWaiting(true);
         Message.Visibility = Loading.Visibility = Visibility.Visible;
         Retry.Visibility = Visibility.Collapsed;
         Loading.IsIndeterminate = true;
@@ -101,7 +107,22 @@ public partial class PlayerWindow : Window
         Finished = FetchAsync(Finished, _request, _camera, _clip, main);
     }
 
-    // While the battery camera is being woken, show the seconds waited instead of the plain loading message.
+    private void ShowVideo(bool shown)
+    {
+        Screen.Visibility = shown ? Visibility.Visible : Visibility.Hidden;
+        ClickLayer.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ShowWaiting(bool waiting)
+    {
+        Spinner.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
+        SpinnerTurn.BeginAnimation(RotateTransform.AngleProperty, waiting
+            ? new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1.1)) { RepeatBehavior = RepeatBehavior.Forever } : null);
+        _waitingSince = Stopwatch.GetTimestamp();
+        _waiting.IsEnabled = waiting;
+    }
+
+    // Until the recording starts to arrive, show the seconds waited. A battery camera that is being woken has its own text.
     private void ShowWake()
     {
         if (Message.Visibility == Visibility.Visible && Loading.Visibility == Visibility.Visible && Loading.IsIndeterminate)
@@ -111,7 +132,9 @@ public partial class PlayerWindow : Window
     private string LoadingText(int? percent = null)
     {
         string status = _autoSwitched ? Ui.T("標準画質に切り替えて読み込んでいます…") : Ui.T("SDカードから録画を読み込んでいます…");
-        return percent is int value ? $"{status}　{value}%" : status;
+        if (percent is int value) return $"{status}　{value}%";
+        int seconds = (int)Stopwatch.GetElapsedTime(_waitingSince).TotalSeconds;
+        return seconds > 0 ? $"{status}　{seconds}{Ui.T(" 秒")}" : status;
     }
 
     private async Task FetchAsync(Task previous, CancellationTokenSource request, CameraPanel camera, Clip clip, bool main)
@@ -141,8 +164,9 @@ public partial class PlayerWindow : Window
             using var media = new Media(_engine, file, FromType.FromPath);
             _player.EnableKeyInput = false;
             _player.EnableMouseInput = false;
+            ShowWaiting(false);
             Message.Visibility = Visibility.Collapsed;
-            Screen.Visibility = Visibility.Visible;
+            ShowVideo(true);
             Screen.MediaPlayer = _player;
             if (!_player.Play(media))
             {
@@ -186,7 +210,9 @@ public partial class PlayerWindow : Window
     private void Error(string text)
     {
         ReleaseClip();
-        Screen.Visibility = Loading.Visibility = Visibility.Hidden;
+        ShowVideo(false);
+        ShowWaiting(false);
+        Loading.Visibility = Visibility.Hidden;
         Message.Visibility = Retry.Visibility = Visibility.Visible;
         Notice.Text = text;
         Controls.IsEnabled = Seek.IsEnabled = Sound.IsEnabled = Speed.IsEnabled = false;

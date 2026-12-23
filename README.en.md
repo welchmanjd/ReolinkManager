@@ -54,7 +54,7 @@ Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on
    }
    ```
 
-5. For each battery-powered camera, save the UID on its own line in a file named after the camera's key, such as `.local/camera2.uid`. If a Windows Firewall rule is required, allow inbound UDP port 48217 to the virtual environment's Python executable on the private profile, scoped to the camera's IP address. Further battery cameras use ports 48218, 48219, and so on, in the listed order. Other cameras connect over TCP port 9000. All of these files are local and unencrypted.
+5. For each battery-powered camera, save the UID on its own line in a file named after the camera's key, such as `.local/camera2.uid`. The PC uses UDP port 48217. Further battery cameras use ports 48218, 48219, and so on, in the listed order. Other cameras connect over TCP port 9000. The viewer reads the UID of the other cameras when it first connects, and saves it in the same way. All of these files are local and unencrypted.
 
 6. Launch in English.
 
@@ -63,6 +63,25 @@ Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on
    ```
 
    Use `--lang ja` or omit the language argument for Japanese. Dates and recording-day searches use Japan Standard Time (UTC+09:00) in both languages.
+
+## When a camera's IP address changes
+
+You do not need to change any settings. The router assigns the cameras' IP addresses, so they can change. The viewer uses the UID to look for the camera on the local network, and checks that it is the same camera before using it.
+
+- **Battery cameras:** The viewer looks for the camera by its UID on every connection. The camera may be asleep, so if it does not answer, the viewer also calls each address on the local network in turn.
+- **Other cameras:** The viewer looks for the camera by its UID when the usual address does not work. It must have connected once before the address changed, so that the UID is saved.
+
+The address that was found is saved in a file for each camera, such as `.local/camera1.address`. `cameras.json` is not changed. If you correct `ip` in `cameras.json`, that address takes precedence.
+
+If a camera is not found, check that it is powered on and connected to the same network as the PC. A camera cannot be found on a network that keeps devices apart, such as a guest Wi-Fi network. After replacing the router, connect both the PC and the cameras to the new one. If the PC is on several networks at once, for example with a VPN, a camera can be harder to find. Disconnect the VPN and try again.
+
+After replacing a camera with another unit, delete that camera's `.uid` and `.address` files in `.local`. For a battery camera, create the `.uid` file again with the new UID.
+
+## Windows Firewall
+
+This viewer does not change Windows settings, and normally needs no Windows Firewall rule.
+
+Versions up to 0.11.1 could need a rule for UDP port 48217 to reach a battery camera. If you added one yourself, you can remove it after checking that this version reaches the battery camera.
 
 ## Supported models
 

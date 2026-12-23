@@ -24,10 +24,15 @@
     <Grid Grid.Row="1" Background="#071015">
       <v:VideoView Name="Screen" Visibility="Hidden">
         <!-- The video itself does not pass clicks to the window. This almost clear layer above it does.
-             Click: pause or resume. It has no tooltip, because a tooltip would cover the video. -->
-        <Border Background="#01000000" MouseLeftButtonDown="VideoClicked"/>
+             Click: pause or resume. It has no tooltip, because a tooltip would cover the video.
+             It is there only while a video is shown. Otherwise it would take the clicks meant for the retry button. -->
+        <Border x:Name="ClickLayer" Background="#01000000" MouseLeftButtonDown="VideoClicked" Visibility="Collapsed"/>
       </v:VideoView>
       <StackPanel Name="Message" VerticalAlignment="Center" HorizontalAlignment="Center">
+        <Ellipse x:Name="Spinner" Width="26" Height="26" Margin="0,0,0,14" HorizontalAlignment="Center"
+                 Stroke="#49DBBB" StrokeThickness="3" StrokeDashArray="5 3" RenderTransformOrigin="0.5,0.5" Visibility="Collapsed">
+          <Ellipse.RenderTransform><RotateTransform x:Name="SpinnerTurn"/></Ellipse.RenderTransform>
+        </Ellipse>
         <TextBlock Name="Notice" HorizontalAlignment="Center" FontSize="15" TextWrapping="Wrap" MaxWidth="560"/>
         <ProgressBar Name="Loading" Width="275" Height="4" Foreground="#49DBBB" Background="#2A424E" BorderThickness="0" Margin="0,18,0,0"/>
         <Button Name="Retry" Content="{ui:UiText 'もう一度試す'}" Margin="0,18,0,0" HorizontalAlignment="Center" Click="TryAgain" Visibility="Collapsed"/>

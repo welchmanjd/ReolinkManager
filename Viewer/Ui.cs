@@ -178,7 +178,7 @@ Wi-Fiの接続モード|Wi-Fi mode
 電池の動作モード|Battery mode
 電池の電圧|Battery voltage
 電池の電流|Battery current
-120秒待ちましたが、電池式カメラから応答がありませんでした。しばらくしてから、もう一度試してください|Waited 120 seconds, but the battery camera did not respond. Try again later.
+120秒待ちましたが、電池式カメラから応答がありませんでした。しばらくしてから、もう一度試してください。続く場合は、カメラの電源と、PCと同じネットワークにつながっているかを確認してください|Waited 120 seconds, but the battery camera did not respond. Try again later. If this continues, check that it is powered on and on the same network as this PC.
 接続を開始しています（{0}秒）|Connecting ({0} s)
 接続中・省電力モードからの復帰を待っています（{0}秒）|Connecting: waiting for the camera to wake from power saving ({0} s)
 カメラが応答しました。取得しています…|The camera answered. Getting data…
@@ -282,7 +282,7 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 オン|On
 カメラ|Camera
 カメラが返した更新情報|Firmware update status reported by camera
-カメラに接続できません|Could not connect to the camera
+カメラに接続できません。カメラの電源と、PCと同じネットワークにつながっているかを確認してください|Could not connect to the camera. Check that it is powered on and on the same network as this PC.
 カメラの「更新」で録画一覧を取得できます。|Refresh the camera to load its recordings.
 カメラのスピーカー音量|Camera speaker volume
 カメラのユーザーと権限|Camera users and roles
@@ -368,7 +368,7 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 映像を表示できませんでした。|Could not display the video.
 映像上のカメラ名の位置|Camera name position on video
 映像上の日時の位置|Timestamp position on video
-応答がありません|No response
+応答がありません。続く場合は、カメラの電源と、PCと同じネットワークにつながっているかを確認してください|No response. If this continues, check that the camera is powered on and on the same network as this PC.
 音あり|Sound on
 音声|Audio
 音声と通知|Audio and notifications
@@ -382,7 +382,7 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 画面表示|Display
 基本サービス|Basic service
 機器情報|Device info
-機種またはカメラ名が一致しません|The camera model or name did not match
+登録したカメラと一致しません。カメラを交換したり、名前を変えたりした場合は、READMEを見て設定を直してください|This is not the camera that was set up. If you replaced or renamed the camera, correct the settings as described in the README.
 逆光補正|Backlight compensation
 逆光補正の設定値|Backlight compensation level
 金|Fri
