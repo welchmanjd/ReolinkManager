@@ -229,7 +229,7 @@ Wi-Fiの接続モード|Wi-Fi mode
 ■　ライブ停止|■ Stop live
 ■ 停止|■ Stop
 ▶　2台ライブ|▶ Live: 2
-▶ 3分ライブ|▶ Live for 3 min
+▶ 3分ライブ|▶ 3-min live
 ▶ ライブ|▶ Live
 ✓ 音あり|✓ Sound on
 ✓ 消音|✓ Mute
