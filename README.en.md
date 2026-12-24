@@ -100,6 +100,27 @@ Other models can be configured, but they are untested. The viewer labels them "U
 - The device information window also shows information that the official app does not, such as the CPU load, connected users, automatic restart time, resolution choices, and the share of the picture covered by each detection area. The available items depend on the model.
 - **Check Wi-Fi signal** in the device information window of a battery camera reads the connected signal and nearby signals with the same network name. The camera card shows the connected signal. If it is unavailable, the card shows the nearby range, labeled "nearby".
 
+## When a battery camera seems to be disconnected
+
+A sleeping battery camera can be slow to answer even when it is neither faulty nor disconnected. These results are from one **Argus 3 Ultra** (firmware `v3.0.0.6395_26042702`), measured on a local network in December 2026.
+
+- While awake, it answered in about 0.1 seconds.
+- After it had not been used for a while, it took 6 seconds to answer a broadcast on one occasion and 52 seconds on another.
+- Two methods were compared four times each, about 20 seconds after the previous connection. With a broadcast alone, it answered only once, after 93 seconds. The other three times it did not answer within 120 seconds. When each IP address on the local network was also called directly (unicast), it answered in about 5 seconds all four times. The PC may have remembered the camera's MAC address from earlier traffic, which would have helped.
+- On another occasion, about 10 seconds of trying to connect directly brought no answer.
+
+If a camera does not connect at once, first wait until the viewer reports a result. It keeps trying for up to 120 seconds. It starts with a broadcast and a call to the last known IP address. If the answer is slow, it also calls each IP address on the local network, provided that it is clear which network to search and the network is not too large. It does not use Reolink's servers to wake the camera. If you are writing similar software, avoid treating a camera as disconnected after only 10 seconds or so.
+
+Only one camera was measured, only a few times, and the cause of the delay is unknown. Whether the camera was really asleep during these measurements was not checked directly. Other models and firmware versions may behave differently.
+
+## For developers of similar software
+
+These findings come from developing this viewer with two RLC-810WA cameras and one Argus 3 Ultra. Other models may behave differently.
+
+- **Firewall:** This was tested with the battery camera awake, on one PC, using a receiving port that the existing Windows Firewall rule did not cover. When the camera's IP address was called directly, no answer was received within 20 seconds, both times. When a call containing the UID was broadcast, the answer was received. The camera was also seen answering from a different UDP port than the one that was called. That is the likely reason, but it is not confirmed. Other devices on the same local network can also receive a broadcast that contains the UID.
+- **Receiving UDP:** After sending to an unused UDP port, Python's asyncio on Windows (`ProactorEventLoop`) can stop receiving on that socket. Two Python issues describe this. [The first](https://github.com/python/cpython/issues/91227) was fixed in 3.11.9, 3.12.3, and 3.13.0, and [the second](https://github.com/python/cpython/issues/127057) in 3.13.16 and 3.14.8. In a test with 3.14.2 inside one PC, receiving stopped when two or more packets were sent in a row. It did not stop with `SIO_UDP_CONNRESET` and `SIO_UDP_NETRESET` turned off for the socket. This viewer turns off both on the UDP sockets that it uses to find cameras and to communicate with battery cameras.
+- **Setting values:** The cameras also return default values for functions they lack, and meaningless numbers. For example, an RLC-810WA that the official app showed as connected at 5 GHz still returned `1` as its Wi-Fi channel (`Wifi.channel`). It is safer not to show every returned value as a real setting.
+
 ## Local data
 
 Keep `.local/`, `output/`, credentials, UIDs, and private screenshots out of the repository. The viewer writes cached snapshots and recording indexes under `output/`. Playback files are temporary and stored under `.local/playback/`. This viewer does not change camera settings or record continuously.
