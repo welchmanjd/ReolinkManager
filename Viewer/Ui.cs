@@ -71,6 +71,10 @@ Wi-Fiの接続モード|Wi-Fi mode
 カスタムモードの録画|Custom mode recording
 カスタムモードの録画時間|Custom mode recording time
 カメラが設定されていません。READMEの手順で .local/cameras.json を作り、アプリを起動し直してください。|No cameras are configured. Create .local/cameras.json as described in the README, then restart the app.
+.local/cameras.json に、使えるカメラの設定がありません。READMEの例と見比べて直し、アプリを起動し直してください。|.local/cameras.json has no usable camera. Compare it with the example in the README, correct it, then restart the app.
+.local/cameras.json の書き方に間違いがあります。{0}行目か、その前の行で、カンマ、かっこ、引用符を確かめて直し、アプリを起動し直してください。|.local/cameras.json has a mistake on line {0} or the line before it. Check the commas, brackets and quotation marks there, then restart the app.
+.local/cameras.json を読み込めませんでした。ほかのアプリで開いていないかを確かめて、アプリを起動し直してください。|Could not read .local/cameras.json. Check that no other app has it open, then restart the app.
+Pythonの環境（.venv フォルダ）がないか、壊れています。READMEの「準備」の手順2の、最初の2つのコマンドをもう一度実行してください。py -3.14 が使えない場合は、先に手順1のPython 3.14を入れてください|The Python environment (.venv folder) is missing or damaged. Run the first two commands in step 2 of "Install and configure" in the README again. If py -3.14 does not work, install Python 3.14 first (step 1)
 カメラ名の横位置|Camera name horizontal position
 カメラ名の縦位置|Camera name vertical position
 カメラ名の背景色|Camera name background
@@ -482,6 +486,7 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 任意の動き|Any motion
 認証エラー。入力ファイルを確認してください|Authentication failed. Check the credentials file.
 認証ファイルが見つからないか形式が違います|Credentials file missing or invalid
+credentials.txt の ID と PASSWORD を、カメラのユーザー名とパスワードに書き換えてください|Replace ID and PASSWORD in credentials.txt with your camera's user name and password
 .local/cameras.json のカメラ設定を確認してください|Check the camera configuration in .local/cameras.json
 否|No
 標準|Standard

@@ -46,6 +46,7 @@ public partial class MainWindow : Window
         bool battery = Cameras.Any(c => c.IsBattery);
         IncludeBattery.Visibility = battery && Cameras.Any(c => !c.IsBattery) ? Visibility.Visible : Visibility.Collapsed;
         BatteryNote.Visibility = battery ? Visibility.Visible : Visibility.Collapsed;
+        NoCameras.Text = CameraService.NoCamerasText;
         NoCameras.Visibility = Cameras.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         _filter = AllFilter;
         RecordingDate.DisplayDateEnd = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(9)).Date;

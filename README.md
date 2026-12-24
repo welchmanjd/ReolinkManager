@@ -10,7 +10,7 @@ Reolinkカメラの静止画、ライブ映像、SDカードの録画、機器�
 
 ## 準備
 
-1. Windows版の .NET 10 SDK、Python 3.14、64ビット版 VLC をインストールします。FFmpegとFFprobeを含むWindows版FFmpegを、プロジェクト直下の `ffmpeg-*/bin` に展開します。
+1. Windows版の [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)、[Python 3.14](https://www.python.org/downloads/windows/)、64ビット版の [VLC](https://www.videolan.org/vlc/download-windows.html) をインストールします。VLCは、ダウンロードボタンの横の一覧から「Installer for 64bit version」を選びます。Windows版のFFmpegもダウンロードします。[FFmpegの公式サイト](https://ffmpeg.org/download.html)が案内している [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) の `ffmpeg-release-essentials.zip` には、必要な `ffmpeg.exe` と `ffprobe.exe` が入っています。
 2. このリポジトリをクローンし、プロジェクト直下で次のPowerShellコマンドを実行します。公開リポジトリはソース配布です。ビルドすると `app` フォルダが作られます。
 
    ```powershell
@@ -19,6 +19,8 @@ Reolinkカメラの静止画、ライブ映像、SDカードの録画、機器�
    dotnet publish .\Viewer\ReolinkManager.csproj -c Release -o .\app
    New-Item -ItemType Directory -Force .local
    ```
+
+   FFmpegのzipファイルを展開し、中にある `ffmpeg-` で始まるフォルダを、プロジェクト直下に置きます。`ffmpeg-〇〇\bin\ffmpeg.exe` という並びになれば正しい場所です。FFmpegのフォルダは1つだけにしてください。2つあると、どちらも使えません。
 
 3. `.local/cameras.json` をUTF-8で作ります。カメラは何台でも、どの順番でも書けます。画面には書いた順に並びます。以下のIPアドレスと名前は例です。
 
@@ -42,7 +44,21 @@ Reolinkカメラの静止画、ライブ映像、SDカードの録画、機器�
    | `battery` | 対応機種以外の電池式カメラでは `true` にします |
    | `battery_wifi_ssid` | 電波強度の確認で照合するSSID。省略すると、カメラが接続中のSSIDを使います |
 
-4. `.local/credentials.json` にカメラのユーザー名とパスワードを書きます。全カメラ共通の設定に加えて、カメラごとにも設定できます。カメラごとの設定がある場合は、そちらだけを使います。
+4. カメラのユーザー名とパスワードを `credentials.txt` に書きます。次のコマンドは、`credentials.txt` がないときだけ、ひな形をコピーして作り、メモ帳で開きます。
+
+   ```powershell
+   if (-not (Test-Path .\credentials.txt)) { Copy-Item .\credentials.example.txt .\credentials.txt }
+   notepad .\credentials.txt
+   ```
+
+   書き換えるのは、ひな形の `credentials.example.txt` ではなく、`credentials.txt` です。一番下の2行の `ID` と `PASSWORD` を書き換えて、保存します。前後の `"` は残してください。このファイルを使う場合は、両方を書き換えるまで、カメラに接続しません。
+
+   ```text
+   User name / ユーザー名: "ID"
+   Password / パスワード: "PASSWORD"
+   ```
+
+   ユーザー名とパスワードがカメラごとに違う場合は、`.local/credentials.json` にも設定できます。カメラごとの設定、`credentials.json` の共通の設定、`credentials.txt` の順に探し、最初に見つかったものだけを使います。本物のユーザー名が `ID`、またはパスワードが `PASSWORD` の場合も、`credentials.json` に書いてください。
 
    ```json
    {
@@ -54,7 +70,7 @@ Reolinkカメラの静止画、ライブ映像、SDカードの録画、機器�
    }
    ```
 
-5. 電池式カメラでは、UIDを `.local/camera2.uid` のように、カメラごとの名前のファイルに1行で保存します。PC側ではUDPのポート48217番を使います。電池式が複数ある場合は、書いた順に48218番、48219番と続きます。そのほかのカメラはTCPのポート9000で接続します。そのほかのカメラのUIDは、最初につながったときにアプリが読み取り、同じ形式で保存します。
+5. 電池式カメラでは、UIDを `.local/camera2.uid` のように、カメラごとの名前のファイルに1行で保存します。UIDは、大文字の英字と数字の16文字です。カメラ本体のラベルにあるQRコードの下か、純正アプリでカメラの歯車のアイコンから開く機器の情報（Device Info）で確認できます（[Reolinkの説明](https://support.reolink.com/articles/900005185523-How-to-Find-the-UID-for-Your-Reolink-Device/)）。UIDは、パスワードと同じように、ほかの人に見せないでください。PC側ではUDPのポート48217番を使います。電池式が複数ある場合は、書いた順に48218番、48219番と続きます。そのほかのカメラはTCPのポート9000で接続します。そのほかのカメラのUIDは、最初につながったときにアプリが読み取り、同じ形式で保存します。
 
 6. ビルドしたアプリを起動します。
 
@@ -124,7 +140,7 @@ RLC-810WA 2台とArgus 3 Ultra 1台で開発したときに、分かったこと
 
 ## ローカルデータと開発
 
-認証情報、UID、接続設定、静止画、録画はローカルに保存されます。設定ファイルは平文です。`.local/` と `output/` を共有対象から外してください。一時再生ファイルの保存先は `.local/playback/` です。
+認証情報、UID、接続設定、静止画、録画はローカルに保存されます。設定ファイルは平文です。`credentials.txt`、`.local/`、`output/` を共有対象から外してください。一時再生ファイルの保存先は `.local/playback/` です。
 
 カメラの設定や実機がなくてもテストを実行できます。
 

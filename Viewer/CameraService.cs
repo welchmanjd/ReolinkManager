@@ -44,6 +44,8 @@ internal static class CameraService
     private static readonly JsonSerializerOptions Defaults = new() { PropertyNameCaseInsensitive = true };
     // Models tested with this program, and whether each one runs on a battery. Keep in step with camera.py.
     internal static readonly Dictionary<string, bool> SupportedModels = new() { ["RLC-810WA"] = false, ["Argus 3 Ultra"] = true };
+    /// <summary>Without any camera: what is wrong with cameras.json. LoadCameras sets it.</summary>
+    internal static string NoCamerasText { get; private set; } = "";
     internal static readonly CameraInfo[] Cameras = LoadCameras();
     // Keep in step with WAKE_LIMIT in camera.py. The viewer waits a little longer, so camera.py reports first.
     internal const int WakeSeconds = 120;
@@ -103,6 +105,7 @@ internal static class CameraService
     private static CameraInfo[] LoadCameras()
     {
         var cameras = new List<CameraInfo>();
+        NoCamerasText = Ui.T(".local/cameras.json に、使えるカメラの設定がありません。READMEの例と見比べて直し、アプリを起動し直してください。");
         try
         {
             using var config = JsonDocument.Parse(File.ReadAllText(Path.Combine(Root, ".local", "cameras.json")));
@@ -120,7 +123,18 @@ internal static class CameraService
                 cameras.Add(new CameraInfo(entry.Name, Text("label"), Text("name"), model, battery));
             }
         }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { }
+        catch (JsonException e)
+        {
+            NoCamerasText = Ui.F($".local/cameras.json の書き方に間違いがあります。{(e.LineNumber ?? 0) + 1}行目か、その前の行で、カンマ、かっこ、引用符を確かめて直し、アプリを起動し直してください。");
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            NoCamerasText = Ui.T("カメラが設定されていません。READMEの手順で .local/cameras.json を作り、アプリを起動し直してください。");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            NoCamerasText = Ui.T(".local/cameras.json を読み込めませんでした。ほかのアプリで開いていないかを確かめて、アプリを起動し直してください。");
+        }
         return [.. cameras];
     }
 
@@ -148,7 +162,9 @@ internal static class CameraService
 
     private static Process Start(string action, string key, params string[] arguments)
     {
-        var start = new ProcessStartInfo(Path.Combine(Root, ".venv", "Scripts", "python.exe"))
+        string python = Path.Combine(Root, ".venv", "Scripts", "python.exe");
+        if (!File.Exists(python)) throw new InvalidDataException(PythonProblem);
+        var start = new ProcessStartInfo(python)
         {
             WorkingDirectory = Root,
             RedirectStandardInput = true, RedirectStandardOutput = true,
@@ -159,10 +175,17 @@ internal static class CameraService
         return Process.Start(start) ?? throw new InvalidOperationException();
     }
 
+    private static string PythonProblem => Ui.T("Pythonの環境（.venv フォルダ）がないか、壊れています。READMEの「準備」の手順2の、最初の2つのコマンドをもう一度実行してください。py -3.14 が使えない場合は、先に手順1のPython 3.14を入れてください");
+
     private static string FriendlyError(string message) => message switch
     {
+        // The first two come from python.exe in .venv, when Python itself or a part of .venv is gone.
+        // The others mean that the libraries are not installed. In every case camera.py could not start.
+        _ when message.StartsWith("did not find executable at") || message.StartsWith("failed to locate pyvenv.cfg")
+            || message.StartsWith("ModuleNotFoundError") || message.StartsWith("ImportError") => PythonProblem,
         "authentication" => Ui.T("認証エラー。入力ファイルを確認してください"),
         "credentials_file" => Ui.T("認証ファイルが見つからないか形式が違います"),
+        "credentials_unedited" => Ui.T("credentials.txt の ID と PASSWORD を、カメラのユーザー名とパスワードに書き換えてください"),
         "camera_config" => Ui.T(".local/cameras.json のカメラ設定を確認してください"),
         "wrong_device" => Ui.T("登録したカメラと一致しません。カメラを交換したり、名前を変えたりした場合は、READMEを見て設定を直してください"),
         "missing_uid" => Ui.T("電池式カメラのUIDファイルを確認してください"),
@@ -290,6 +313,7 @@ internal static class CameraService
             var text = await process.StandardOutput.ReadToEndAsync(deadline.Token);
             await process.WaitForExitAsync(deadline.Token);
             if (process.ExitCode == 0) return null;
+            if (string.IsNullOrWhiteSpace(text)) return FriendlyError(await watch.Error());
             using var doc = JsonDocument.Parse(text);
             var data = doc.RootElement.GetProperty(key);
             if (data.TryGetProperty("error", out var error)) return FriendlyError(error.GetString() ?? "");

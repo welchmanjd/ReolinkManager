@@ -83,6 +83,9 @@ CAMERAS = configured_cameras(CAMERA_CONFIG)
 # Plain-text login file, used only when .local/credentials.json has no login for the camera.
 CREDENTIALS = ROOT / str(CAMERA_CONFIG.get('credentials_file') or 'credentials.txt')
 BATTERY_WIFI_SSID = CAMERA_CONFIG.get('battery_wifi_ssid') or ''
+# The two lines to read from it: the placeholder in credentials.example.txt, the way it is written there, and the older way.
+LOGIN_LINES = (('ID', (r'^User name(?: / ユーザー名)?: "([^\r\n]+)"[ \t]*$', r'ユーザー名は「([^\r\n]+)」[。 \t]*$')),
+               ('PASSWORD', (r'^Password(?: / パスワード)?: "([^\r\n]+)"[ \t]*$', r'パスワードは「([^\r\n]+)」[。 \t]*$')))
 JST = timezone(timedelta(hours=9))
 # Device responses, identifiers, credentials and images must never reach the log.
 logging.disable(logging.CRITICAL)
@@ -90,6 +93,10 @@ logging.disable(logging.CRITICAL)
 
 class CredentialsFormatError(Exception):
     pass
+
+
+class CredentialsUnedited(Exception):
+    """The login file still has the placeholders of the example. They must not be tried on a camera."""
 
 
 class CameraConfigError(Exception):
@@ -174,12 +181,15 @@ def credentials(key):
             if 'username' in logins or 'password' in logins:
                 return stored_login(logins)
         data = CREDENTIALS.read_text(encoding='utf-8-sig')
-        values = []
-        for label in ('ユーザー名', 'パスワード'):
-            matches = re.findall(label + r'は「([^\r\n]+)」[。 \t]*$', data, re.MULTILINE)
-            if len(matches) != 1:
+        values, unedited = [], False
+        for placeholder, patterns in LOGIN_LINES:
+            as_in_example, older = (re.findall(pattern, data, re.MULTILINE) for pattern in patterns)
+            if len(as_in_example + older) != 1:
                 raise CredentialsFormatError
-            values.append(matches[0])
+            values += as_in_example + older
+            unedited |= as_in_example == [placeholder]  # In the older way, the same word is a real login.
+        if unedited:
+            raise CredentialsUnedited
         return tuple(values)
     except (OSError, ValueError):
         raise CredentialsFormatError from None
@@ -371,6 +381,8 @@ def error_code(exc):
         return 'authentication'
     if isinstance(exc, CredentialsFormatError):
         return 'credentials_file'
+    if isinstance(exc, CredentialsUnedited):
+        return 'credentials_unedited'
     if isinstance(exc, WrongDevice):
         return 'wrong_device'
     if isinstance(exc, MissingIdentity):

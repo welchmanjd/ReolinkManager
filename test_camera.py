@@ -87,6 +87,46 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(camera.CredentialsFormatError):
             camera.credentials('camera1')
 
+    def test_example_login_file_works_only_after_editing(self):
+        path = self.root / 'login.txt'
+        example = (Path(__file__).parent / 'credentials.example.txt').read_text(encoding='utf-8')
+
+        def edited(user, password):  # Only the two login lines are edited, as a person would do it.
+            return example.replace('"ID"', f'"{user}"').replace('"PASSWORD"', f'"{password}"')
+
+        for text in (example, edited('sample', 'PASSWORD'), edited('ID', 'dummy')):
+            path.write_text(text, encoding='utf-8')
+            with self.assertRaises(camera.CredentialsUnedited) as caught:
+                camera.credentials('camera1')
+            self.assertEqual(camera.error_code(caught.exception), 'credentials_unedited')
+        for password in ('dummy', 'a"b\\c 」d#1'):
+            path.write_text(edited('sample', password), encoding='utf-8-sig')
+            self.assertEqual(camera.credentials('camera1'), ('sample', password))
+        path.write_text('User name: "sample"\nPassword: "dummy"', encoding='utf-8')
+        self.assertEqual(camera.credentials('camera1'), ('sample', 'dummy'))
+        # The placeholders can also be a real login: in a file written the older way, and in credentials.json.
+        for login in (('ID', 'dummy'), ('sample', 'PASSWORD'), ('ID', 'PASSWORD')):
+            path.write_text('ユーザー名は「{}」\nパスワードは「{}」'.format(*login), encoding='utf-8')
+            self.assertEqual(camera.credentials('camera1'), login)
+        path.write_text(example, encoding='utf-8')
+        stored = self.root / 'credentials.json'
+        stored.write_text('{"username": "ID", "password": "PASSWORD"}', encoding='utf-8')
+        self.assertEqual(camera.credentials('camera1'), ('ID', 'PASSWORD'))
+        stored.unlink()
+        for broken in ('User name: "sample"\nPassword: dummy', 'User name: "a"\nユーザー名は「b」\nPassword: "dummy"'):
+            path.write_text(broken, encoding='utf-8')
+            with self.assertRaises(camera.CredentialsFormatError):
+                camera.credentials('camera1')
+
+    async def test_unedited_login_file_never_connects(self):
+        (self.root / 'login.txt').write_bytes((Path(__file__).parent / 'credentials.example.txt').read_bytes())
+        with patch.object(camera, 'Host') as host:
+            for key in SPECS:
+                with self.assertRaises(camera.CredentialsUnedited):
+                    async with camera.camera(key):
+                        pass
+            host.assert_not_called()
+
     def test_camera_login_takes_precedence_and_never_falls_back_when_incomplete(self):
         (self.root / 'login.txt').write_text('ユーザー名は「text」\nパスワードは「t」', encoding='utf-8')
         stored = self.root / 'credentials.json'

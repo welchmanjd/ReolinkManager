@@ -10,7 +10,7 @@ Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on
 
 ## Install and configure
 
-1. Install the Windows .NET 10 SDK, Python 3.14, and 64-bit VLC. Extract an FFmpeg build containing `ffmpeg.exe` and `ffprobe.exe` to an `ffmpeg-*/bin` directory under the project root.
+1. Install the Windows versions of the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), [Python 3.14](https://www.python.org/downloads/windows/), and 64-bit [VLC](https://www.videolan.org/vlc/download-windows.html). For VLC, choose "Installer for 64bit version" from the list next to the download button. Also download FFmpeg for Windows. `ffmpeg-release-essentials.zip` from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/), which the [official FFmpeg site](https://ffmpeg.org/download.html) links to, contains the required `ffmpeg.exe` and `ffprobe.exe`.
 2. Clone the source repository. From the project root, create the Python environment and build the viewer. The build creates the `app` directory.
 
    ```powershell
@@ -19,6 +19,8 @@ Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on
    dotnet publish .\Viewer\ReolinkManager.csproj -c Release -o .\app
    New-Item -ItemType Directory -Force .local
    ```
+
+   Extract the FFmpeg zip file, and put the folder inside it whose name starts with `ffmpeg-` in the project root. The result should look like `ffmpeg-...\bin\ffmpeg.exe`. Keep only one FFmpeg folder. With two, neither is used.
 
 3. Save a UTF-8 file at `.local/cameras.json`. List any number of cameras in any order. The viewer shows them in the same order. The IP addresses and names below are examples.
 
@@ -42,7 +44,21 @@ Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on
    | `battery` | Set to `true` for a battery-powered camera of an untested model |
    | `battery_wifi_ssid` | The network name used by the Wi-Fi signal check. Without it, the check uses the network that the camera is connected to |
 
-4. Save the camera login in `.local/credentials.json`. The top-level login applies to all cameras. A camera with its own entry uses only that entry.
+4. Write the camera's user name and password in `credentials.txt`. These commands create the file from the example, only if it does not exist yet, and open it in Notepad.
+
+   ```powershell
+   if (-not (Test-Path .\credentials.txt)) { Copy-Item .\credentials.example.txt .\credentials.txt }
+   notepad .\credentials.txt
+   ```
+
+   Edit `credentials.txt`, not the example file `credentials.example.txt`. In the last two lines, replace `ID` and `PASSWORD`, and save the file. Keep the `"` marks around them. When the viewer uses this file, it does not connect to a camera until both are replaced.
+
+   ```text
+   User name / ユーザー名: "ID"
+   Password / パスワード: "PASSWORD"
+   ```
+
+   If the cameras have different logins, you can also use `.local/credentials.json`. The viewer looks for the camera's own entry, then the shared login in `credentials.json`, then `credentials.txt`. It uses only the first one it finds. Use `credentials.json` as well if your real user name is `ID` or your real password is `PASSWORD`.
 
    ```json
    {
@@ -54,7 +70,7 @@ Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on
    }
    ```
 
-5. For each battery-powered camera, save the UID on its own line in a file named after the camera's key, such as `.local/camera2.uid`. The PC uses UDP port 48217. Further battery cameras use ports 48218, 48219, and so on, in the listed order. Other cameras connect over TCP port 9000. The viewer reads the UID of the other cameras when it first connects, and saves it in the same way. All of these files are local and unencrypted.
+5. For each battery-powered camera, save the UID on its own line in a file named after the camera's key, such as `.local/camera2.uid`. The UID has 16 characters, uppercase letters and digits. Find it below the QR code on the camera's label, or in the official app: tap the camera's gear icon and open Device Info ([Reolink's instructions](https://support.reolink.com/articles/900005185523-How-to-Find-the-UID-for-Your-Reolink-Device/)). Keep the UID as private as the password. The PC uses UDP port 48217. Further battery cameras use ports 48218, 48219, and so on, in the listed order. Other cameras connect over TCP port 9000. The viewer reads the UID of the other cameras when it first connects, and saves it in the same way. All of these files are local and unencrypted.
 
 6. Launch in English.
 
@@ -123,7 +139,7 @@ These findings come from developing this viewer with two RLC-810WA cameras and o
 
 ## Local data
 
-Keep `.local/`, `output/`, credentials, UIDs, and private screenshots out of the repository. The viewer writes cached snapshots and recording indexes under `output/`. Playback files are temporary and stored under `.local/playback/`. This viewer does not change camera settings or record continuously.
+Keep `credentials.txt`, `.local/`, `output/`, other credentials, UIDs, and private screenshots out of the repository. The viewer writes cached snapshots and recording indexes under `output/`. Playback files are temporary and stored under `.local/playback/`. This viewer does not change camera settings or record continuously.
 
 Run the local tests with `.\.venv\Scripts\python.exe -m unittest -v test_camera`. The tests do not require cameras or their configuration.
 

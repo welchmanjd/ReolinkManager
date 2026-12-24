@@ -1,6 +1,7 @@
 # Local camera credentials, exports and recordings
 /*.txt
 !/requirements.txt
+!/credentials.example.txt
 /app/
 /app-[0-9]*/
 /.private/

@@ -483,6 +483,7 @@ public partial class CameraPanel : UserControl
             Reload();
             if (RefreshError == null && !stillOnly && ValidSignal(_summary?.Signal, IsBattery)) RememberSignal(_summary!.Signal!.Value);
         }
+        catch (InvalidDataException e) { RefreshError = e.Message; }
         catch { RefreshError = Ui.T("更新できませんでした"); }
         finally
         {
@@ -541,6 +542,7 @@ public partial class CameraPanel : UserControl
             }), token, stage);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (InvalidDataException e) { error = e.Message; }
         catch { error = Ui.T("映像を表示できません"); }
         finally
         {
