@@ -35,7 +35,11 @@ internal record WifiScan(string Ssid, int Count, [property: JsonPropertyName("mi
 }
 internal sealed class PlaybackDownloadException(string code, string message) : IOException(message)
 {
+    internal string Code => code;
     internal bool CanTryOtherQuality => code is "ClipUnavailable" or "NoDataError" or "UnexpectedDataError";
+    // The next recording of the same camera would fail in the same way.
+    internal bool EndsCamera => code is "connection" or "battery_unavailable" or "busy" or "wrong_device" or "missing_uid"
+        or "authentication" or "credentials_file" or "credentials_unedited" or "camera_config";
 }
 
 internal static class CameraService
@@ -199,15 +203,16 @@ internal static class CameraService
         _ => Ui.T("取得できませんでした")
     };
 
-    internal static async Task<string> Download(Clip clip, bool main, Action<int> progress, CancellationToken token,
+    /// <summary>Without main or sub, the whole recording is fetched for saving. Its row has to be in the save list.</summary>
+    internal static async Task<string> Download(Clip clip, bool? main, Action<int> progress, CancellationToken token,
         Action<string>? stage = null)
     {
         string ticket = Guid.NewGuid().ToString("N");
         string path = Path.Combine(Root, ".local", "playback", ticket + ".mp4");
-        string[] arguments = ["--watch", "--profile", main ? "main" : "sub",
+        string[] arguments = ["--watch", .. main is bool high ? ["--profile", high ? "main" : "sub"] : new[] { "--saving" },
             "--ticket", ticket, "--start", clip.Start.ToUnixTimeSeconds().ToString(),
             "--end", clip.End.ToUnixTimeSeconds().ToString()];
-        if (clip.RecordingDay is DateOnly day) arguments = [.. arguments, "--date", DayKey(day)];
+        if (main != null && clip.RecordingDay is DateOnly day) arguments = [.. arguments, "--date", DayKey(day)];
         using var process = Start("playback", clip.Key, arguments);
         var watch = new Progress(process, stage);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -234,6 +239,26 @@ internal static class CameraService
             File.Delete(path);
             throw;
         }
+    }
+
+    private static string SaveList(string key) => Path.Combine(Root, "output", key, "recordings-saving.json");
+
+    /// <summary>Keeps the rows that are being saved, for camera.py. An update of the list can drop them meanwhile.</summary>
+    internal static void KeepSaveList(string key, IEnumerable<Clip> clips)
+    {
+        static string Text(DateTimeOffset time) =>
+            time.ToString("yyyy-MM-dd'T'HH:mm:sszzz", System.Globalization.CultureInfo.InvariantCulture);
+        Directory.CreateDirectory(Path.GetDirectoryName(SaveList(key))!);
+        File.WriteAllText(SaveList(key), JsonSerializer.Serialize(new
+        {
+            clips = clips.Select(clip => new { start = Text(clip.Start), end = Text(clip.End) })
+        }));
+    }
+
+    internal static void ForgetSaveList(string key)
+    {
+        try { File.Delete(SaveList(key)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     private static string DayKey(DateOnly day) => day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);

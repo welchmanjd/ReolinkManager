@@ -1,0 +1,32 @@
+<Window x:Class="ReolinkManager.SaveWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="clr-namespace:ReolinkManager"
+        Title="{ui:UiText '録画の保存'}" Width="560" SizeToContent="Height" ResizeMode="CanMinimize"
+        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI, Yu Gothic UI" FontSize="13"
+        Background="#F2F6F7" Foreground="{StaticResource Ink}" UseLayoutRounding="True" Closing="OnClosing">
+  <!-- One recording and many are saved with the same window. -->
+  <StackPanel Margin="22,18">
+    <TextBlock Name="Heading" FontSize="18" FontWeight="SemiBold"/>
+    <TextBlock Name="Current" Margin="0,10,0,0" TextTrimming="CharacterEllipsis"/>
+    <ProgressBar Name="Bar" Height="6" Maximum="100" Margin="0,10,0,0" Foreground="{StaticResource Accent}" Background="#DCE6E9" BorderThickness="0"/>
+    <TextBlock Name="Notice" Margin="0,8,0,0" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+    <ScrollViewer Name="FailureArea" MaxHeight="170" Margin="0,10,0,0" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+      <ItemsControl Name="Failures">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,8,5"/></DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </ScrollViewer>
+    <DockPanel Margin="0,14,0,0">
+      <Button Name="ChangeFolder" DockPanel.Dock="Right" Content="{ui:UiText '保存先を変更'}" Click="Change" Padding="11,5" Margin="12,0,0,0"/>
+      <TextBlock Name="Folder" VerticalAlignment="Center" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"
+                 ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+    </DockPanel>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+      <Button Name="Again" Content="{ui:UiText 'もう一度'}" Click="TryAgain" Margin="0,0,8,0"/>
+      <Button Name="OpenFolder" Content="{ui:UiText 'フォルダを開く'}" Click="ShowFolder" Margin="0,0,8,0"/>
+      <Button Name="Finish" Click="StopOrClose"/>
+    </StackPanel>
+  </StackPanel>
+</Window>

@@ -3,9 +3,11 @@ import asyncio
 from contextlib import asynccontextmanager, nullcontext
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -26,7 +28,125 @@ SPECS = {
 }
 
 
+CLIP_START = datetime(2026, 12, 24, 9, 32, 5, tzinfo=camera.JST)
+
+
+def recorded(name, second, seconds, clock, stamped=True):
+    """A made-up recording as the camera sends it: ten frames and five pieces of sound for each second. The first frame
+    is recorded this many seconds after CLIP_START, and clock is the camera's frame clock at CLIP_START."""
+    stamp = int((CLIP_START + timedelta(seconds=second)).replace(tzinfo=timezone.utc).timestamp())
+    items = []
+    for n in range(round(seconds * 10) + 1):
+        body = f'{name}-{n}'.encode() * 3
+        key = n % 20 == 0
+        extra = struct.pack('<I', stamp + n // 10) if stamped else b''
+        time_us = (clock + round(second * 1e6) + n * 100_000) & 0xFFFFFFFF
+        items.append((b'00dc' if key else b'01dc') + b'H265' + struct.pack('<IIII', len(body), len(extra), time_us, 0)
+                     + extra + body + bytes(-len(body) % 8))
+        if n % 2:
+            items.append(b'05wb' + struct.pack('<HH', len(body), len(body)) + body + bytes(-len(body) % 8))
+    return b''.join(items)
+
+
+def pick(stream, seconds, step=1000):
+    file = BytesIO()
+    picker = camera.RecordingPicker(CLIP_START, seconds, file)
+    for at in range(0, len(stream), step):
+        picker.feed(stream[at:at + step])
+    begin, end = picker.find()
+    return file.getvalue()[begin:end]
+
+
+HEADER = b'1002' + bytes(28)
+
+
+def header(second):
+    """The camera names the start of the recording that comes first."""
+    t = CLIP_START + timedelta(seconds=second)
+    return b'1002' + bytes(14) + bytes((t.year - 1900, t.month, t.day, t.hour, t.minute, t.second)) + bytes(8)
+
+
 class CameraTests(unittest.IsolatedAsyncioTestCase):
+    def test_whole_recording_is_taken_out_from_between_its_neighbours(self):
+        for clock in (5_000_000, 0xFFFFFFFF - 12_000_000):  # The frame clock also starts again in the middle.
+            wanted = recorded('wanted', 0, 37.5, clock)
+            before, after = recorded('before', -1, 9, clock), recorded('after', 32, 7, clock)
+            soon, later = recorded('soon', 38, 2, clock), recorded('later', 39, 0.5, clock)
+            for stream in (wanted, before + wanted + after, wanted + soon, wanted + later):
+                for step in (7, 1000, len(stream) + 99):
+                    self.assertEqual(pick(HEADER + stream, 36, step), wanted)
+
+    def test_earlier_recording_that_ends_in_the_same_second_is_left_out(self):
+        clock = 5_000_000
+        wanted, before = recorded('wanted', 0, 55.6, clock), recorded('before', 0, 5.7, clock)
+        self.assertEqual(pick(HEADER + before + wanted, 54), wanted)
+
+    def test_recording_that_joins_the_next_one_without_a_border_is_refused(self):
+        # The next recording goes on to the end of the request, whether the camera takes that to the start or the end of the second.
+        wanted = recorded('wanted', 0, 30.8, 0)
+        for until in (34, 34.9):
+            with self.assertRaises(camera.ClipUnclear):
+                pick(HEADER + wanted + recorded('next', 30.9, until - 30.9, 0), 30)
+
+    def test_recording_that_joins_the_one_before_without_a_border_is_refused(self):
+        wanted, before = recorded('wanted', 0.9, 30.5, 0), recorded('before', 0, 0.8, 0)
+        alone = recorded('wanted', 0, 30.5, 0)
+        self.assertEqual(pick(header(0) + alone, 30), alone)
+        with self.assertRaises(camera.ClipUnavailable):
+            pick(header(-20) + before + wanted, 30)
+
+    def test_recording_without_time_stamps_is_refused(self):
+        with self.assertRaises(camera.ClipUnclear):
+            pick(HEADER + recorded('wanted', 0, 30.8, 0, stamped=False), 30)
+
+    def test_recording_with_a_missing_part_is_refused(self):
+        wanted, after = recorded('wanted', 0, 30.8, 0), recorded('after', 32, 2, 0)
+        hole = wanted[:5000] + wanted[5003:]
+        for stream in (wanted[:-5], hole, hole + after, recorded('wanted', 0, 29.3, 0), recorded('wanted', 0, 29.3, 0) + after):
+            with self.assertRaises(camera.ClipUnavailable) as caught:
+                pick(HEADER + stream, 30)
+            self.assertNotIsInstance(caught.exception, camera.ClipUnclear)
+        self.assertEqual(pick(HEADER + wanted + after[:-5], 30), wanted)  # Only the next one is cut off.
+
+    def test_recording_that_cannot_be_told_apart_or_is_incomplete_is_refused(self):
+        clock = 5_000_000
+        wanted = recorded('wanted', 0, 30.5, clock)
+        for stream in (wanted + recorded('twin', 0, 30.2, clock),  # two that fit
+                       recorded('wanted', 0, 34.9, clock)):  # goes on until the end of the request
+            with self.assertRaises(camera.ClipUnclear):
+                pick(HEADER + stream, 30)
+        for stream in (b'', HEADER, recorded('wanted', 0, 20, clock), recorded('other', 3, 30, clock)):
+            with self.assertRaises(camera.ClipUnavailable) as caught:
+                pick(stream, 30)
+            self.assertNotIsInstance(caught.exception, camera.ClipUnclear)
+
+    async def test_saving_asks_for_a_later_end_and_converts_only_the_wanted_recording(self):
+        wanted, after = recorded('wanted', 0, 31, 0), recorded('after', 25, 8, 0)
+        written, asked = [], []
+
+        async def download(*args):
+            asked.append(args[:4])
+            yield HEADER + wanted
+            yield after
+
+        async def decode(chunks):
+            async for chunk in chunks:
+                yield chunk
+
+        @asynccontextmanager
+        async def writer(path, seconds=None):
+            self.assertIsNone(seconds)
+            yield SimpleNamespace(write=written.append, drain=AsyncMock())
+
+        client = SimpleNamespace(baichuan=SimpleNamespace(_download_recording=download))
+        end = CLIP_START + timedelta(seconds=30)
+        with patch.object(camera, 'mp4_writer', writer), patch('builtins.print'), \
+                patch.object(camera, 'MediaStream', lambda: SimpleNamespace(_decode_mpegts=decode)):
+            await camera.save_clip(client, CLIP_START, end, self.root / 'clip.mp4')
+        self.assertEqual(asked, [(0, CLIP_START, end + timedelta(seconds=4), 'main')])
+        self.assertEqual(b''.join(written), wanted)
+        self.assertEqual(list(self.root.iterdir()), [])  # The received data is not left behind.
+
     def test_wifi_scan_filters_exact_ssid_and_keeps_all_matching_candidates(self):
         nets = [('Example Wi-Fi', '-59'), ('Example Wi-Fi', '-68'), ('Example Wi-Fi', '-59'),
                 ('Guest Wi-Fi', '-40'), ('Example Wi-Fi', '100'), ('Example Wi-Fi', 'unknown')]
@@ -664,6 +784,19 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         for args in [('camera2', a, b + 10), ('camera2', b, a), ('unconfigured', a, b)]:
             with self.assertRaises(camera.ClipUnavailable):
                 camera.recording_range(*args)
+
+    def test_recording_being_saved_stays_available_after_the_list_is_updated(self):
+        folder = self.root / 'output' / 'camera2'
+        folder.mkdir(parents=True)
+        end = CLIP_START + timedelta(seconds=20)
+        # The viewer writes these times without fractions of a second.
+        row = {'start': '2026-12-24T09:32:05+09:00', 'end': '2026-12-24T09:32:25+09:00'}
+        (folder / 'recordings-saving.json').write_text(json.dumps({'clips': [row]}))
+        (folder / 'recordings.json').write_text('{"clips": []}')
+        epochs = int(CLIP_START.timestamp()), int(end.timestamp())
+        self.assertEqual(camera.recording_range('camera2', *epochs, saving=True), (CLIP_START, end))
+        with self.assertRaises(camera.ClipNotIndexed):
+            camera.recording_range('camera2', *epochs)
 
     async def test_history_keeps_recent_index_and_uses_selected_jst_day(self):
         folder = self.root / 'output' / 'camera3'

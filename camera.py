@@ -13,16 +13,17 @@ from pathlib import Path
 import re
 import socket
 from socket import AF_INET, IPPROTO_UDP
+import struct
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryFile
 import threading
 from time import monotonic
 from xml.etree import ElementTree as ET
 
 from reolink_aio.api import Host, ConnectionEnum
 from reolink_aio.baichuan import udp_protocol as udp, xmls
-from reolink_aio.baichuan.media_decoder import MediaStream
+from reolink_aio.baichuan.media_decoder import MAGIC_AUDIO, MAGIC_STREAM_HEADER, MAGIC_VIDEO, MAGICS, MediaStream
 from reolink_aio.exceptions import CredentialsInvalidError, ReolinkConnectionError, ReolinkError
 
 ROOT = Path(__file__).resolve().parent
@@ -1186,11 +1187,18 @@ class ClipNotIndexed(ClipUnavailable):
     pass
 
 
-def recording_range(key, start_epoch, end_epoch, day=None):
+class ClipUnclear(ClipUnavailable):
+    pass
+
+
+def recording_range(key, start_epoch, end_epoch, day=None, saving=False):
     """Only request a clip still in the local SD index. Never use a filename as a path."""
     if key not in CAMERAS or not start_epoch or not end_epoch or end_epoch <= start_epoch:
         raise ClipNotIndexed
     name = 'recordings.json' if day is None else f'recordings-{day.isoformat()}.json'
+    if saving:
+        # The viewer's own copy of the rows that it is saving. An update can drop old rows from the other files meanwhile.
+        name = 'recordings-saving.json'
     path = ROOT / 'output' / key / name
     try:
         index = json.loads(path.read_bytes())
@@ -1203,40 +1211,177 @@ def recording_range(key, start_epoch, end_epoch, day=None):
     raise ClipNotIndexed
 
 
-async def fetch_clip(client, start, end, profile, path):
-    # Use the same Baichuan media demuxer as stream_mp4. Write a seekable MP4
-    # directly to the local file, without transcoding or holding a full clip in RAM.
-    media = MediaStream()
-    seconds = int((end - start).total_seconds())
+@asynccontextmanager
+async def mp4_writer(path, seconds=None):
+    """Takes MPEG-TS and writes a seekable MP4 without transcoding. With seconds, the MP4 ends there."""
+    limit = [] if seconds is None else ['-t', str(seconds)]
     process = await asyncio.create_subprocess_exec(
         video_tool('ffmpeg'), '-nostdin', '-n', '-v', 'error', '-protocol_whitelist', 'pipe',
         '-f', 'mpegts', '-i', 'pipe:0', '-map', '0:v:0', '-map', '0:a:0?',
-        '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-t', str(seconds), '-f', 'mp4', str(path),
+        '-c', 'copy', '-bsf:a', 'aac_adtstoasc', *limit, '-f', 'mp4', str(path),
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW)
     try:
-        chunks = client.baichuan._download_recording(0, start, end, profile, media)
-        update = 0
-        async with aclosing(chunks), aclosing(media._decode_mpegts(chunks)) as packets:
-            async for packet in packets:
-                if packet:
-                    process.stdin.write(packet)
-                    await process.stdin.drain()
-                if monotonic() >= update:
-                    print(min(99, int(100 * media.video_duration / seconds)), flush=True)
-                    update = monotonic() + 0.35
-                if media.video_duration >= seconds:
-                    break
+        yield process.stdin
         process.stdin.close()
         if await process.wait() != 0 or not path.stat().st_size:
-            raise ClipUnavailable
-        if media.video_duration + min(3, seconds * 0.25) < seconds:
             raise ClipUnavailable
     finally:
         if process.returncode is None:
             with suppress(ProcessLookupError):
                 process.kill()
             await process.wait()
+
+
+async def fetch_clip(client, start, end, profile, path):
+    # Use the same Baichuan media demuxer as stream_mp4. Write the MP4 directly
+    # to the local file, without holding a full clip in RAM.
+    media = MediaStream()
+    seconds = int((end - start).total_seconds())
+    async with mp4_writer(path, seconds) as mp4:
+        chunks = client.baichuan._download_recording(0, start, end, profile, media)
+        update = 0
+        async with aclosing(chunks), aclosing(media._decode_mpegts(chunks)) as packets:
+            async for packet in packets:
+                if packet:
+                    mp4.write(packet)
+                    await mp4.drain()
+                if monotonic() >= update:
+                    print(min(99, int(100 * media.video_duration / seconds)), flush=True)
+                    update = monotonic() + 0.35
+                if media.video_duration >= seconds:
+                    break
+    if media.video_duration + min(3, seconds * 0.25) < seconds:
+        raise ClipUnavailable
+
+
+class RecordingPicker:
+    """Takes one whole recording out of a media stream that can also hold parts of its neighbours.
+
+    The times in the list have no fractions of a second, so a request for exactly that range can miss the last
+    frames. Asking for END_MARGIN more brings them, and with them the start of the next recording and the end of
+    an earlier one that overlaps. Each recording arrives as its own run of frames: between two runs, the clock of
+    the frames goes back or jumps ahead.
+
+    Measured with two models: a recording was 0 to 2 seconds longer than in the list, never shorter. A next recording
+    went on to the end of the request. So if no border shows between the two, the run is END_MARGIN too long.
+    """
+    END_MARGIN = 4  # seconds
+    LONGER = 2.5  # seconds that a recording can be longer than in the list
+    GAP = 500_000  # microseconds between two frames of the same recording, at most. Half of it before a key frame.
+
+    def __init__(self, start, seconds, file):
+        # The camera stamps its key frames with the local time, as if that were UTC.
+        self._second = int(start.replace(tzinfo=timezone.utc).timestamp())
+        self._name = bytes((start.year - 1900, start.month, start.day, start.hour, start.minute, start.second))
+        self._other_first = False
+        self._seconds = seconds
+        self._file = file
+        self._runs = []  # [position in the file, length in microseconds] of each run that starts in the wanted second
+        self._wanted = False
+        self._damaged = set()  # Runs with a part missing.
+        self._stamped = True
+        self._clock = None
+        self._rest = b''
+
+    @property
+    def progress(self):
+        return self._runs[-1][1] / 1e6 / self._seconds if self._runs else 0
+
+    def feed(self, chunk):
+        data = self._rest + chunk
+        at = 0
+        while len(data) - at >= 8:
+            magic = data[at:at + 4]
+            if magic in MAGIC_STREAM_HEADER:
+                size = 32
+            elif magic in MAGIC_VIDEO:
+                if len(data) - at < 28:
+                    break
+                length, extra, clock, stamp = struct.unpack_from('<IIIxxxxI', data, at + 8)
+                size = 24 + extra + length + -length % 8
+            elif magic in MAGIC_AUDIO:
+                length, = struct.unpack_from('<H', data, at + 4)
+                size = 8 + length + -length % 8
+            else:
+                # Like the library: go on with the next known mark. One can be split over two chunks.
+                if self._wanted:
+                    self._damaged.add(len(self._runs) - 1)
+                at = min((found for mark in MAGICS if (found := data.find(mark, at + 1)) >= 0), default=len(data) - 3)
+                continue
+            if len(data) - at < size:
+                break
+            if magic in MAGIC_STREAM_HEADER and not self._runs:
+                # Holds the start of the recording that comes first. That can be an earlier one that ends just before.
+                self._other_first = any(data[at + 18:at + 24]) and data[at + 18:at + 24] != self._name
+            if magic in MAGIC_VIDEO:
+                self._frame(magic == MAGIC_VIDEO[0], stamp if extra >= 4 else None, clock)
+            if self._wanted and magic not in MAGIC_STREAM_HEADER:
+                self._file.write(data[at:at + size])
+            at += size
+        self._rest = data[at:]
+
+    def _frame(self, key_frame, stamp, clock):
+        gap = None if self._clock is None else (clock - self._clock) & 0xFFFFFFFF  # The clock starts again after 71 minutes.
+        self._clock = clock
+        if key_frame and stamp is None:
+            self._stamped = False
+        # Every recording starts with a key frame, so a smaller gap is enough there.
+        if gap is None or gap > (self.GAP // 2 if key_frame else self.GAP):
+            self._wanted = key_frame and stamp == self._second and not (gap is None and self._other_first)
+            if self._wanted:
+                self._runs.append([self._file.tell(), 0])
+        elif self._wanted:
+            self._runs[-1][1] += gap
+
+    def find(self):
+        """The part of the file that holds the recording, after the camera has reported the end of the data.
+        An earlier recording can end in the wanted second as well, so the length has to fit too."""
+        if not self._stamped:
+            raise ClipUnclear  # Nothing shows which recording this is.
+        if self._wanted and self._rest:
+            self._damaged.add(len(self._runs) - 1)  # The last frame or piece of sound is cut off.
+        ends = [begin for begin, _ in self._runs[1:]] + [self._file.tell()]
+        # The last frame starts a moment before the end.
+        long_enough = [(number, begin, end, length / 1e6) for number, ((begin, length), end) in enumerate(zip(self._runs, ends))
+                       if length / 1e6 >= self._seconds - 0.2]
+        if not long_enough:
+            raise ClipUnavailable
+        if len(long_enough) != 1 or long_enough[0][3] > self._seconds + self.LONGER:
+            raise ClipUnclear
+        number, begin, end, _ = long_enough[0]
+        if number in self._damaged:
+            raise ClipUnavailable
+        return begin, end
+
+
+async def save_clip(client, start, end, path):
+    """Write the whole recording, in the quality that the camera recorded, as an MP4."""
+    seconds = int((end - start).total_seconds())
+    # Windows removes this file when it is closed, even if this program is stopped.
+    with TemporaryFile(dir=path.parent) as file:
+        picker = RecordingPicker(start, seconds, file)
+        chunks = client.baichuan._download_recording(
+            0, start, end + timedelta(seconds=picker.END_MARGIN), 'main', MediaStream())
+        update = 0
+        async with aclosing(chunks):
+            async for chunk in chunks:
+                picker.feed(chunk)
+                if monotonic() >= update:
+                    print(min(99, int(100 * picker.progress)), flush=True)
+                    update = monotonic() + 0.35
+        begin, stop = picker.find()
+
+        async def recording():
+            file.seek(begin)
+            while part := file.read(min(1 << 18, stop - file.tell())):
+                yield part
+
+        async with mp4_writer(path) as mp4, aclosing(MediaStream()._decode_mpegts(recording())) as packets:
+            async for packet in packets:
+                if packet:
+                    mp4.write(packet)
+                    await mp4.drain()
 
 
 def cancel_when_closed():
@@ -1255,7 +1400,7 @@ def cancel_when_closed():
 async def playback(args):
     if not args.camera or not re.fullmatch('[a-f0-9]{32}', args.ticket or ''):
         raise ClipUnavailable
-    start, end = recording_range(args.camera, args.start, args.end, args.date)
+    start, end = recording_range(args.camera, args.start, args.end, args.date, args.saving)
     directory = LOCAL / 'playback'
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (args.ticket + '.mp4')
@@ -1265,7 +1410,10 @@ async def playback(args):
         cancel_when_closed()
     try:
         async with camera(args.camera) as (client, _), asyncio.timeout(180):
-            await fetch_clip(client, start, end, args.profile, path)
+            if args.saving:
+                await save_clip(client, start, end, path)
+            else:
+                await fetch_clip(client, start, end, args.profile, path)
         print(100, flush=True)
     except BaseException:
         path.unlink(missing_ok=True)
@@ -1421,6 +1569,7 @@ async def main():
     parser.add_argument('--end', type=int)
     parser.add_argument('--ticket')
     parser.add_argument('--watch', action='store_true')
+    parser.add_argument('--saving', action='store_true')
     parser.add_argument('--date', type=date.fromisoformat)
     parser.add_argument('--months', type=int, choices=range(1, 13), default=12)
     args = parser.parse_args()

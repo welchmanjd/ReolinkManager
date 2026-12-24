@@ -711,5 +711,33 @@ AI検知の対象|AI detection targets
 ひな形・無効・不明な項目を隠す（{0}件）|Hide template, invalid, and unknown fields ({0})
 自動|Automatic
 手動|Manual
+表示中の録画を保存|Save listed recordings
+下の一覧にある録画のうち、保存先にまだ無いものをPCに保存します|Saves the recordings listed below to this PC, except those already in the save folder
+保存|Save
+録画の保存|Save recordings
+録画の保存先を選んでください|Choose a folder for saved recordings
+前の保存先が見つかりません。録画の保存先を選んでください|The previous save folder was not found. Choose a folder for saved recordings
+録画を保存しています|Saving recordings
+保存が終わりました|Saving finished
+保存を中止しました|Saving stopped
+中止しています…|Stopping…
+保存できなかった録画があります|Some recordings were not saved
+{0} / {1}本|{0} of {1}
+保存 {0}本　｜　保存済み {1}本　｜　失敗 {2}本　｜　未処理 {3}本|Saved {0}  ｜  Already saved {1}  ｜  Failed {2}  ｜  Not processed {3}
+保存先　{0}|Save folder: {0}
+保存先を変更|Change folder
+フォルダを開く|Open folder
+もう一度|Try again
+中止|Stop
+閉じる|Close
+保存先の空き容量が足りません|The save folder's drive is full
+保存先に書き込めません|Cannot write to the save folder
+保存先のフォルダを開けませんでした。|Could not open the save folder.
+保存を始められませんでした。アプリのフォルダに書き込めるかを確かめてください。|Could not start saving. Check that the app's folder can be written to.
+同じ名前になる録画が、一覧にもう1本あります|Another recording in the list would get the same name
+前後の録画との区切りを確かめられませんでした|Could not tell it apart from the recordings next to it
+録画を最後まで受け取れませんでした|The whole recording did not arrive
+時間内に受け取れませんでした|It did not arrive in time
+{0}の残りの録画は、同じ理由で失敗するため飛ばしました。|Skipped the other recordings of {0}, because they would fail for the same reason.
 """;
 }

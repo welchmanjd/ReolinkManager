@@ -40,9 +40,10 @@ public partial class CameraPanel : UserControl
     internal bool IsTested => CameraService.SupportedModels.ContainsKey(Model);
     internal static string TestedModels => string.Join(", ", CameraService.SupportedModels.Keys);
     internal bool Playing => _live != null;
-    private bool _fetching;
-    internal bool CanStart => !Playing && !(IsBattery && (_updating || _fetching));
-    internal bool CanRefresh => !_updating && !(IsBattery && (Playing || _fetching));
+    private int _fetching; // Playing and saving can fetch from a wired camera at the same time.
+    private Task _saving = Task.CompletedTask;
+    internal bool CanStart => !Playing && !(IsBattery && (_updating || _fetching > 0));
+    internal bool CanRefresh => !_updating && !(IsBattery && (Playing || _fetching > 0));
     internal string? RefreshError { get; private set; }
     internal Task StreamTask { get; private set; } = Task.CompletedTask;
     internal Task RefreshTask { get; private set; } = Task.CompletedTask;
@@ -452,20 +453,45 @@ public partial class CameraPanel : UserControl
 
     internal async Task<string> Download(Clip clip, bool main, Action<int> progress, CancellationToken token)
     {
-        _fetching = true;
+        ++_fetching;
         SyncButtons();
         try
         {
             if (IsBattery && Playing) Stop();
-            if (IsBattery) await Task.WhenAll(StreamTask, RefreshTask).WaitAsync(token);
+            if (IsBattery) await Task.WhenAll(StreamTask, RefreshTask, _saving).WaitAsync(token);
             token.ThrowIfCancellationRequested();
             return await CameraService.Download(clip, main, progress, token, BeginWake(Ui.T("カメラが応答しました。録画を読み込んでいます…")));
         }
-        finally
+        finally { FinishFetch(); }
+    }
+
+    /// <summary>Fetches a whole recording to save it. A battery camera takes one connection at a time,
+    /// so while it is in use this fails at once. It does not stop the live view.</summary>
+    internal Task<string> FetchToSave(Clip clip, Action<int> progress, CancellationToken token)
+    {
+        if (IsBattery && (Playing || _updating || _fetching > 0))
+            throw new PlaybackDownloadException("busy", Ui.T("カメラは使用中です"));
+        var task = FetchToSaveAsync(clip, progress, token);
+        _saving = task.ContinueWith(_ => { }, TaskScheduler.Default);
+        return task;
+    }
+
+    private async Task<string> FetchToSaveAsync(Clip clip, Action<int> progress, CancellationToken token)
+    {
+        ++_fetching;
+        SyncButtons();
+        try
         {
-            _fetching = false;
-            FinishBusy();
+            return await CameraService.Download(clip, null, progress, token, BeginWake(Ui.T("カメラが応答しました。録画を読み込んでいます…")));
         }
+        finally { FinishFetch(); }
+    }
+
+    private void FinishFetch()
+    {
+        --_fetching;
+        // Only a battery camera's card shows the fetch. On a wired one, an update can be running that shows its own text.
+        if (IsBattery) FinishBusy(); else SyncButtons();
     }
 
     private async Task UpdateDataAsync(bool stillOnly)

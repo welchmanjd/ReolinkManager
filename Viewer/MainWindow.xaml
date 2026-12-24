@@ -42,9 +42,11 @@
         <Grid.RowDefinitions><RowDefinition Height="Auto" MinHeight="45"/><RowDefinition Height="42"/><RowDefinition Height="42"/><RowDefinition/></Grid.RowDefinitions>
         <DockPanel>
           <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
-            <TextBlock Text="{ui:UiText 'SDカードの録画'}" FontSize="17" FontWeight="Bold"/>
+            <TextBlock Text="{ui:UiText 'SDカードの録画'}" FontSize="17" FontWeight="Bold" VerticalAlignment="Center"/>
             <TextBlock Name="RecordingPeriod" Text="{ui:UiText '直近24時間'}" Margin="16,0,10,0" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
             <TextBlock Name="Count" FontWeight="Bold" Foreground="{StaticResource Accent}" VerticalAlignment="Center"/>
+            <Button Name="SaveButton" Content="{ui:UiText '表示中の録画を保存'}" Click="SaveShown" Padding="11,5" Margin="16,0,0,0"
+                    ToolTip="{ui:UiText '下の一覧にある録画のうち、保存先にまだ無いものをPCに保存します'}"/>
           </StackPanel>
           <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="20,0,0,0" Focusable="False">
             <StackPanel Name="Filters" Orientation="Horizontal">
@@ -86,6 +88,7 @@
           <DataGrid.ContextMenu>
             <ContextMenu>
               <MenuItem Header="{ui:UiText '録画を再生'}" Click="PlaySelected"/>
+              <MenuItem Name="SaveMenu" Header="{ui:UiText '保存'}" Click="SaveSelected"/>
               <MenuItem Header="{ui:UiText '元のパスをコピー'}" Click="CopyPath"/>
             </ContextMenu>
           </DataGrid.ContextMenu>

@@ -13,6 +13,7 @@ public partial class MainWindow : Window
     private Button _filter;
     private bool _canClose;
     private PlayerWindow? _player;
+    private SaveWindow? _save;
     private DateOnly? _historyDate;
     private bool _syncingAvailableDays;
     private sealed record AvailableDay(DateOnly Day, int? Count)
@@ -103,6 +104,8 @@ public partial class MainWindow : Window
         if (Table.ItemsSource is not Clip[] old || !list.SequenceEqual(old))
             Table.ItemsSource = list;
         Empty.Visibility = list.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        SaveButton.IsEnabled = list.Length > 0 && _save is not { Saving: true };
+        SaveMenu.IsEnabled = SaveButton.IsEnabled;
         RecordingPeriod.Text = _historyDate is DateOnly day ? Ui.F($"{day:yyyy/MM/dd}（日本時間）") : Ui.T("直近24時間");
         RecentButton.IsEnabled = _historyDate != null;
         UpdateSearchButton();
@@ -268,6 +271,27 @@ public partial class MainWindow : Window
         if (Table.SelectedItem is Clip clip) OpenRecording(clip);
     }
 
+    private void SaveShown(object sender, RoutedEventArgs e) => SaveRecordings(Table.ItemsSource as Clip[] ?? []);
+
+    private void SaveSelected(object sender, RoutedEventArgs e)
+    {
+        if (Table.SelectedItem is Clip clip) SaveRecordings([clip]);
+    }
+
+    private void SaveRecordings(Clip[] chosen)
+    {
+        // The list can change while the user chooses a folder and while it saves. What was shown at the click counts.
+        if (chosen.Length == 0 || _save is { Saving: true } || Table.ItemsSource is not Clip[] listed) return;
+        if (SaveFiles.CurrentFolder(this) is not string folder) return;
+        _save?.Close();
+        var window = new SaveWindow(SaveFiles.Plan(chosen, listed, Cameras.Select(c => c.Label)), Cameras, folder, _closing.Token) { Owner = this };
+        window.Changed += Display;
+        window.Closed += (_, _) => { if (_save == window) _save = null; };
+        _save = window;
+        window.Show();
+        window.Begin();
+    }
+
     private void CopyPath(object sender, RoutedEventArgs e)
     {
         if (Table.SelectedItem is not Clip clip) return;
@@ -389,11 +413,14 @@ public partial class MainWindow : Window
         if (_closing.IsCancellationRequested) return;
         _closing.Cancel();
         var player = _player;
+        var save = _save;
         player?.Close();
+        save?.Hide();
         IsEnabled = false;
         Hide();
         await Task.Yield();
         if (player != null) await player.Finished;
+        if (save != null) await save.Finished;
         await Task.WhenAll(Cameras.SelectMany(c => new[] { c.StreamTask, c.RefreshTask }));
         _canClose = true;
         Close();
