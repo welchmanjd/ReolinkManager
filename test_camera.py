@@ -520,6 +520,113 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(left, [True])
                 os.close(read_end)
 
+    async def test_large_live_view_logs_out_even_if_no_picture_comes(self):
+        """The viewer closes it while the camera sends nothing. Waiting for the next picture could take 6 seconds."""
+        commands, left = [], []
+        requested = asyncio.Event()
+
+        async def send(cmd_id, body, **_):
+            commands.append((cmd_id, body))
+            requested.set()
+
+        client = SimpleNamespace(baichuan=SimpleNamespace(_payload_queue={}, send=send))
+
+        @asynccontextmanager
+        async def connect(key):
+            try:
+                yield client, {}
+            finally:
+                left.append(key)
+
+        read_end, write_end = os.pipe()
+        read = os.read
+        with patch.object(camera, 'camera', connect), \
+                patch.object(camera.os, 'read', lambda _, size: read(read_end, size)), \
+                patch('sys.argv', ['camera.py', 'view', '--camera', 'camera1', '--profile', 'main']):
+            task = asyncio.create_task(camera.main())
+            await asyncio.wait_for(requested.wait(), 5)
+            await asyncio.sleep(0.1)
+            self.assertFalse(task.done())
+            os.close(write_end)
+            self.assertEqual(await asyncio.wait_for(task, 2), 2)
+        os.close(read_end)
+        # Start and stop of the same stream, and nothing else.
+        self.assertEqual([command for command, _ in commands], [3, 4])
+        self.assertTrue(all('<streamType>mainStream</streamType>' in body for _, body in commands))
+        self.assertEqual(left, ['camera1'])
+        self.assertEqual(client.baichuan._payload_queue, {})
+
+    async def test_closing_during_the_cleanup_does_not_cut_it_short(self):
+        """The camera ended the stream, or the work was done. The viewer closes while the camera is being left."""
+        for action, close_during, expected in (
+                (['view', '--profile', 'main'], 'stop', ['start', 'stop', 'stopped', 'logout', 'logged out']),
+                (['view', '--profile', 'main'], 'logout', ['start', 'stop', 'stopped', 'logout', 'logged out']),
+                (['settings', '--watch'], 'logout', ['logout', 'logged out'])):
+            events, reached = [], asyncio.Event()
+
+            async def slow(first, last):
+                events.append(first)
+                if first == close_during:
+                    reached.set()
+                await asyncio.sleep(0.3)
+                events.append(last)
+
+            async def send(cmd_id, **_):
+                if cmd_id == 3:
+                    events.append('start')
+                    next(iter(client.baichuan._payload_queue.values())).put_nowait(b'')  # The camera ends the stream.
+                else:
+                    await slow('stop', 'stopped')
+
+            client = SimpleNamespace(logout=lambda: slow('logout', 'logged out'),
+                                     baichuan=SimpleNamespace(_payload_queue={}, send=send, _connection=None))
+            read_end, write_end = os.pipe()
+            read = os.read
+            with self.subTest(action=action, close_during=close_during), \
+                    patch.object(camera, 'credentials', return_value=('user', 'secret')), \
+                    patch.object(camera, 'connect_wired', AsyncMock(return_value=(client, {}))), \
+                    patch.object(camera, 'read_settings', AsyncMock(return_value={})), \
+                    patch.object(camera.os, 'read', lambda _, size: read(read_end, size)), \
+                    patch('sys.argv', ['camera.py', *action, '--camera', 'camera1']), patch('sys.stdout'), patch('sys.stderr'):
+                task = asyncio.create_task(camera.main())
+                await asyncio.wait_for(reached.wait(), 5)
+                os.close(write_end)
+                self.assertEqual(await asyncio.wait_for(task, 5), 2)
+                self.assertEqual(events, expected)
+            os.close(read_end)
+
+    async def test_live_view_is_standard_unless_asked_and_high_quality_needs_a_wired_camera(self):
+        asked = []
+
+        @asynccontextmanager
+        async def connect(key):
+            yield key, {}
+
+        async def stream(client, profile):
+            asked.append((client, profile))
+            yield 'H264', b'picture'
+
+        async def decoder(codec, size):
+            asked.append(size)
+            raise EOFError
+
+        with patch.object(camera, 'camera', connect), patch.object(camera, 'live_video', stream), \
+                patch.object(camera, 'start_decoder', decoder), patch.object(camera, 'cancel_when_closed'), \
+                patch.object(camera.threading, 'Thread'), patch('sys.stderr'):
+            for key, options, expected in (
+                    ('camera1', [], [('camera1', 'sub'), '640:360']),
+                    ('camera3', [], [('camera3', 'sub'), '896:512']),
+                    ('camera1', ['--profile', 'main'], [('camera1', 'main'), '2560:1440'])):
+                asked.clear()
+                with self.subTest(key=key, options=options), patch('sys.argv', ['camera.py', 'view', '--camera', key, *options]):
+                    self.assertEqual(await camera.main(), 1)
+                    self.assertEqual(asked, expected)
+            asked.clear()
+            with patch('sys.argv', ['camera.py', 'view', '--camera', 'camera3', '--profile', 'main']), \
+                    self.assertRaises(SystemExit):
+                await camera.main()
+            self.assertEqual(asked, [])
+
     async def test_port_in_use_is_not_retried(self):
         error = camera.ReolinkConnectionError('busy')
         error.__cause__ = OSError(10048, 'in use')

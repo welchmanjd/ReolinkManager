@@ -293,9 +293,12 @@ public partial class CameraPanel : UserControl
 
     private Window? _liveWindow;
     private bool _windowStarted;
+    private Image? _largePicture; // Lies over the card's picture in the large window. Empty while that one is shown.
+    private LargeLive? _large;
+    internal Task LargeTask { get; private set; } = Task.CompletedTask;
 
-    /// <summary>Shows this card's live picture in a large window. It reuses the card's connection: a camera that
-    /// is already live is not connected twice. Closing the window stops only a live view that the window started.</summary>
+    /// <summary>Shows this card's live picture in a large window. Closing the window stops only a live view that the window
+    /// started. A wired camera gets a second connection for the high quality, see StartLarge.</summary>
     private void OpenLiveWindow(object sender, RoutedEventArgs e)
     {
         if (e is MouseButtonEventArgs { ClickCount: > 1 }) return;
@@ -316,9 +319,12 @@ public partial class CameraPanel : UserControl
             Margin = new Thickness(14), Padding = new Thickness(12, 6, 12, 6), Child = state,
             HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top
         };
+        _largePicture = new Image { Stretch = Stretch.Uniform };
         var screen = new Grid { Background = new SolidColorBrush(Color.FromRgb(12, 27, 34)) };
         screen.Children.Add(picture);
+        screen.Children.Add(_largePicture);
         screen.Children.Add(badge);
+        _ = new LiveZoom(screen, picture, _largePicture);
         var owner = Window.GetWindow(this);
         _liveWindow = new Window
         {
@@ -328,11 +334,38 @@ public partial class CameraPanel : UserControl
         _liveWindow.KeyDown += (_, key) => { if (key.Key == System.Windows.Input.Key.Escape) _liveWindow?.Close(); };
         _liveWindow.Closed += (_, _) =>
         {
+            StopLarge();
             _liveWindow = null;
+            _largePicture = null;
             if (_windowStarted && Playing) Stop();
             _windowStarted = false;
         };
         _liveWindow.Show();
+        StartLarge();
+    }
+
+    /// <summary>Gets the high quality while the large window is open and the card is live. A battery camera takes only one
+    /// connection at a time, so its window keeps the card's picture.</summary>
+    private void StartLarge()
+    {
+        if (IsBattery || _liveWindow == null || _large != null || _live is not { IsCancellationRequested: false }) return;
+        _large = new LargeLive(Camera, LargeTask, ShowLarge, _closing);
+        LargeTask = _large.Finished;
+    }
+
+    private void StopLarge()
+    {
+        _large?.Stop();
+        _large = null;
+        ShowLarge(null, false);
+    }
+
+    /// <summary>Without a picture the window shows the card's. failed says so in the title, so that a lower quality is noticed.</summary>
+    private void ShowLarge(ImageSource? picture, bool failed)
+    {
+        if (_liveWindow == null || _largePicture == null) return;
+        _largePicture.Source = picture;
+        _liveWindow.Title = failed ? Ui.F($"{Label}　ライブ（標準画質）") : Ui.F($"{Label}　ライブ");
     }
 
     internal Task<DeviceSettings> ReadSettings(CancellationToken closed = default) =>
@@ -550,12 +583,14 @@ public partial class CameraPanel : UserControl
         // A battery camera's three minutes start with its first frame, because waking it can take long.
         SyncButtons();
         StreamTask = Play(_live.Token);
+        StartLarge();
     }
 
     internal void Stop()
     {
         _manualStop = true;
         _live?.Cancel();
+        StopLarge();
         SyncButtons();
     }
 
@@ -599,6 +634,7 @@ public partial class CameraPanel : UserControl
             TimedOut = IsBattery && Frames > 0 && token.IsCancellationRequested && !_manualStop && !_closing.IsCancellationRequested;
             EndWait();
             _windowStarted = false;
+            StopLarge(); // Also when the card's stream failed. Then nothing has cancelled it.
             _live?.Dispose();
             _live = null;
             _liveError = token.IsCancellationRequested ? null : error;

@@ -311,13 +311,15 @@ internal static class CameraService
         finally { await CloseAsync(process); }
     }
 
-    private static async Task CloseAsync(Process process)
+    private static Task CloseAsync(Process process) => CloseAsync(process, TimeSpan.FromSeconds(4));
+
+    private static async Task CloseAsync(Process process, TimeSpan grace)
     {
         if (process.HasExited) return;
         try
         {
             process.StandardInput.Close();
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(4));
+            await process.WaitForExitAsync().WaitAsync(grace);
         }
         catch (Exception e) when (e is TimeoutException or IOException or InvalidOperationException)
         {
@@ -351,7 +353,9 @@ internal static class CameraService
         finally { await CloseAsync(process); }
     }
 
+    // Keep both in step with picture_size in camera.py.
     internal static (int Width, int Height) FrameSize(bool battery) => battery ? (896, 512) : (640, 360);
+    internal static readonly (int Width, int Height) LargeSize = (2560, 1440);
 
     internal static async Task<string?> Play(CameraInfo camera, Action<byte[]> onFrame, CancellationToken token,
         Action<string>? stage = null)
@@ -380,5 +384,28 @@ internal static class CameraService
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return Ui.T("ライブ映像の応答がありません"); }
         finally { await CloseAsync(process); }
         return null;
+    }
+
+    /// <summary>Receives a wired camera's high-quality live view for the large window. It ends with an exception: the stream
+    /// ended, no picture came in time, or token was cancelled. It always reads on, because camera.py gives up when the
+    /// viewer falls behind. arrived is called on the reading thread for each picture in pictures.Reading.</summary>
+    internal static async Task PlayLarge(CameraInfo camera, NewestPicture pictures, Action arrived, CancellationToken token)
+    {
+        using var process = Start("view", camera.Key, "--profile", "main");
+        _ = new Progress(process, null); // Nothing reads the error code here, but its pipe has to be emptied.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        try
+        {
+            while (true)
+            {
+                await process.StandardOutput.BaseStream.ReadExactlyAsync(pictures.Reading, deadline.Token).ConfigureAwait(false);
+                // A little longer than camera.py waits for the camera, so camera.py ends first.
+                deadline.CancelAfter(TimeSpan.FromSeconds(8));
+                arrived();
+            }
+        }
+        // camera.py may need 3 seconds to stop the stream and 6 to log out, if the camera does not answer.
+        finally { await CloseAsync(process, TimeSpan.FromSeconds(10)); }
     }
 }

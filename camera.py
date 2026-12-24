@@ -399,13 +399,26 @@ def error_code(exc):
     return type(exc).__name__
 
 
+async def to_the_end(cleanup):
+    """Finish a cleanup even if the viewer closes meanwhile. That cancels this task, but only once."""
+    task = asyncio.create_task(cleanup)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
 async def leave(client, battery):
-    with suppress(Exception):
-        async with asyncio.timeout(6):
-            bc = client.baichuan
-            await client.logout()
-            if battery and bc._connection is not None and bc._connection.connection_open:
-                await bc._connection.close()
+    async def log_out():
+        with suppress(Exception):
+            async with asyncio.timeout(6):
+                bc = client.baichuan
+                await client.logout()
+                if battery and bc._connection is not None and bc._connection.connection_open:
+                    await bc._connection.close()
+
+    await to_the_end(log_out())
 
 
 async def log_in(client, spec):
@@ -1467,6 +1480,12 @@ async def live_video(client, profile):
     queue = asyncio.Queue()
     bc._payload_queue[queue_key] = queue
     media = MediaStream()
+
+    async def stop():
+        with suppress(Exception):
+            async with asyncio.timeout(3):
+                await bc.send(cmd_id=4, body=xml, ch_id=0, mess_id=message, retry=1)
+
     try:
         await bc.send(cmd_id=3, body=xml, ch_id=0, mess_id=message, retry=1)
         while True:
@@ -1487,9 +1506,7 @@ async def live_video(client, profile):
             media.audio_us.clear()
     finally:
         bc._payload_queue.pop(queue_key, None)
-        with suppress(Exception):
-            async with asyncio.timeout(3):
-                await bc.send(cmd_id=4, body=xml, ch_id=0, mess_id=message, retry=1)
+        await to_the_end(stop())
 
 
 async def check_live(key, profile):
@@ -1509,7 +1526,14 @@ async def check_live(key, profile):
     return result
 
 
-async def view(key):
+def picture_size(battery, profile):
+    """The size of the pictures that view sends. Keep in step with FrameSize in CameraService.cs."""
+    if profile == 'main':
+        return '2560:1440'
+    return '896:512' if battery else '640:360'
+
+
+async def view(key, profile='sub'):
     """Pipe BGR frames to the Windows viewer, keeping the source aspect ratio."""
     stop = threading.Event()
 
@@ -1521,12 +1545,16 @@ async def view(key):
         finally:
             stop.set()
 
-    threading.Thread(target=wait_for_parent, daemon=True).start()
-    size = '896:512' if CAMERAS[key].battery else '640:360'
+    if profile == 'main':
+        # The viewer may close this while no picture comes. Do not wait for the next one, so there is time to log out.
+        cancel_when_closed()
+    else:
+        threading.Thread(target=wait_for_parent, daemon=True).start()
+    size = picture_size(CAMERAS[key].battery, profile)
     ffmpeg = source = None
     async with camera(key) as (client, _):
         try:
-            async with aclosing(live_video(client, 'sub')) as stream:
+            async with aclosing(live_video(client, profile)) as stream:
                 async for codec, frame in stream:
                     if stop.is_set():
                         return
@@ -1620,9 +1648,13 @@ async def main():
     if args.action == 'view':
         if not args.camera:
             parser.error('view requires --camera')
+        if args.profile == 'main' and CAMERAS[args.camera].battery:
+            parser.error('view --profile main is available for wired cameras')
         try:
-            await view(args.camera)
+            await view(args.camera, args.profile)
             return 0
+        except asyncio.CancelledError:
+            return 2
         except Exception as e:
             print(error_code(e), file=sys.stderr)
             return 1

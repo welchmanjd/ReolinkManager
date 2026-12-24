@@ -434,7 +434,7 @@ public partial class MainWindow : Window
         if (player != null) await player.Finished;
         if (save != null) await save.Finished;
         await SaveFiles.ImagesPlaced;
-        await Task.WhenAll(Cameras.SelectMany(c => new[] { c.StreamTask, c.RefreshTask }));
+        await Task.WhenAll(Cameras.SelectMany(c => new[] { c.StreamTask, c.LargeTask, c.RefreshTask }));
         _canClose = true;
         Close();
     }

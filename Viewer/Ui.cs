@@ -201,6 +201,7 @@ Pythonの環境（.venv フォルダ）がないか、壊れています。READM
 3分ライブを大きく開く|Open the 3-minute live view large
 ライブを大きく開く|Open the live view large
 {0}　ライブ|{0}  Live
+{0}　ライブ（標準画質）|{0}  Live (standard quality)
 クリックで3分ライブを大きく表示。右クリックでメニュー|Click for a large 3-minute live view. Right-click for more
 クリックでライブを大きく表示。右クリックでメニュー|Click for a large live view. Right-click for more
 主要な項目だけ表示|Show main items only
