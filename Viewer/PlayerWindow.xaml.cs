@@ -28,6 +28,12 @@ public partial class PlayerWindow : Window
     private long? _videoStarting;
     private bool _allowFallback, _autoSwitched;
     private long _stepTarget, _steppedAt;
+    private const double MaxZoom = 8;
+    // The part of the picture in view, in fractions of its width and height. It keeps the picture's shape.
+    private Rect _view = new(0, 0, 1, 1);
+    private Point? _dragFrom;
+    private bool _dragged, _savingImage;
+    private readonly DispatcherTimer _noted = new() { Interval = TimeSpan.FromSeconds(4) };
     internal Task Finished { get; private set; } = Task.CompletedTask;
 
     public PlayerWindow()
@@ -36,9 +42,11 @@ public partial class PlayerWindow : Window
         ShowPlaybackChoices();
         _timer.Tick += Tick;
         _waiting.Tick += (_, _) => ShowWake();
+        _noted.Tick += (_, _) => ShowQuality();
         Closed += (_, _) =>
         {
             _closed = true;
+            _noted.Stop();
             ShowWaiting(false);
             if (_camera != null) _camera.Changed -= ShowWake;
             _request?.Cancel();
@@ -55,6 +63,7 @@ public partial class PlayerWindow : Window
         _clip = clip;
         Heading.Text = Title = Ui.F($"{clip.Location}　SDカード録画");
         Stamp.Text = $"{clip.Start:yyyy/MM/dd  HH:mm:ss}  –  {clip.End:HH:mm:ss}";
+        _view = new Rect(0, 0, 1, 1);
         LoadClip(true, 0, allowFallback: true);
     }
 
@@ -100,11 +109,26 @@ public partial class PlayerWindow : Window
         NoSound.Visibility = Visibility.Collapsed;
         Sub.Background = main ? Brushes.WhiteSmoke : Brushes.Turquoise;
         Main.Background = main ? Brushes.Turquoise : Brushes.WhiteSmoke;
-        Status.Text = main ? Ui.T("高画質 4K") : Ui.T("標準画質");
+        ShowQuality();
         Pause.Content = Ui.T("一時停止");
         SetTime(resume, _clip.Seconds * 1000);
         _request = new CancellationTokenSource();
         Finished = FetchAsync(Finished, _request, _camera, _clip, main);
+    }
+
+    private void ShowQuality()
+    {
+        _noted.Stop();
+        Status.Text = _main ? Ui.T("高画質 4K") : Ui.T("標準画質");
+    }
+
+    // Shows a short message in place of the quality for a few seconds.
+    private void Note(string text)
+    {
+        if (_closed) return;
+        _noted.Stop();
+        Status.Text = text;
+        _noted.Start();
     }
 
     private void ShowVideo(bool shown)
@@ -149,7 +173,9 @@ public partial class PlayerWindow : Window
             if (_engine == null)
             {
                 Core.Initialize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "VideoLAN", "VLC"));
-                _engine = new LibVLC("--no-video-title-show", "--no-sub-autodetect-file", "--no-metadata-network-access", "--quiet");
+                // Without no-snapshot-preview and no-osd, a saved image and the path of its temporary file would appear on the video.
+                _engine = new LibVLC("--no-video-title-show", "--no-sub-autodetect-file", "--no-metadata-network-access",
+                    "--no-snapshot-preview", "--no-osd", "--quiet");
             }
             var file = await camera.Download(clip, main, pct =>
             {
@@ -229,7 +255,11 @@ public partial class PlayerWindow : Window
         }
         if (_videoStarting is long started)
         {
-            if (_player.VoutCount > 0) _videoStarting = null;
+            if (_player.VoutCount > 0)
+            {
+                _videoStarting = null;
+                if (Zoomed) ShowView(); // Another quality of the same recording keeps the part in view.
+            }
             else if (state == VLCState.Ended || Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(12))
             {
                 PlaybackFailed(Ui.T("映像を表示できませんでした。"));
@@ -306,14 +336,145 @@ public partial class PlayerWindow : Window
         else _player.SetPause(_player.IsPlaying);
     }
 
-    private void VideoClicked(object sender, MouseButtonEventArgs e)
+    private void VideoPressed(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
         // The clickable layer lives in its own small window above the video. Keep the keys working in this one.
         Activate();
         // Every click pauses or resumes at once, so the picture stops where the user clicked.
         // A double click does nothing more: it was too easy to set off by accident.
-        Toggle(this, new RoutedEventArgs());
+        // While zoomed the press may start a drag instead, so a click counts when the button comes up.
+        if (!Zoomed) Toggle(this, new RoutedEventArgs());
+        else if (ClickLayer.CaptureMouse())
+        {
+            _dragFrom = e.GetPosition(ClickLayer);
+            _dragged = false;
+        }
+    }
+
+    private void VideoDragged(object sender, MouseEventArgs e)
+    {
+        if (_dragFrom != null) DragTo(e.GetPosition(ClickLayer));
+    }
+
+    private void VideoReleased(object sender, MouseButtonEventArgs e)
+    {
+        if (_dragFrom == null) return;
+        e.Handled = true;
+        bool click = !_dragged;
+        ClickLayer.ReleaseMouseCapture();
+        if (click) Toggle(this, new RoutedEventArgs());
+    }
+
+    private void DragEnded(object sender, MouseEventArgs e)
+    {
+        _dragFrom = null;
+        ClickLayer.Cursor = null;
+    }
+
+    private bool Zoomed => _view.Width < 1;
+
+    // The wheel can arrive here from the layer above the video or, with some mouse settings, from this window itself.
+    private void WheelTurned(object sender, MouseWheelEventArgs e)
+    {
+        e.Handled = true;
+        ZoomAt(e.GetPosition(ClickLayer), Math.Pow(1.25, e.Delta / 120.0));
+    }
+
+    // The point under the mouse stays where it is.
+    private void ZoomAt(Point mouse, double factor)
+    {
+        if (_ended || PictureArea() is not Rect area) return;
+        double size = Math.Clamp(_view.Width / factor, 1 / MaxZoom, 1);
+        if (size > 0.999) size = 1; // Rounding must not leave it a hair short of the whole picture.
+        double x = Math.Clamp((mouse.X - area.X) / area.Width, 0, 1), y = Math.Clamp((mouse.Y - area.Y) / area.Height, 0, 1);
+        MoveView(_view.X + x * (_view.Width - size), _view.Y + y * (_view.Height - size), size);
+    }
+
+    private void DragTo(Point mouse)
+    {
+        if (_dragFrom is not Point from || PictureArea() is not Rect area) return;
+        var moved = mouse - from;
+        if (!_dragged && Math.Abs(moved.X) < SystemParameters.MinimumHorizontalDragDistance
+            && Math.Abs(moved.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+        _dragged = true;
+        _dragFrom = mouse;
+        ClickLayer.Cursor = Cursors.SizeAll;
+        MoveView(_view.X - moved.X / area.Width * _view.Width, _view.Y - moved.Y / area.Height * _view.Height, _view.Width);
+    }
+
+    private void MoveView(double x, double y, double size)
+    {
+        _view = new Rect(Math.Clamp(x, 0, 1 - size), Math.Clamp(y, 0, 1 - size), size, size);
+        ShowView();
+    }
+
+    private (int Width, int Height)? PictureSize()
+    {
+        uint width = 0, height = 0;
+        return _player != null && _player.Size(0, ref width, ref height) && width > 0 && height > 0 ? ((int)width, (int)height) : null;
+    }
+
+    // Where the picture is drawn on the layer. A window of another shape has black bars beside it.
+    private Rect? PictureArea()
+    {
+        double width = ClickLayer.ActualWidth, height = ClickLayer.ActualHeight;
+        if (PictureSize() is not var (w, h) || width <= 0 || height <= 0) return null;
+        double scale = Math.Min(width / w, height / h);
+        return new Rect((width - w * scale) / 2, (height - h * scale) / 2, w * scale, h * scale);
+    }
+
+    // LibVLC 3 takes the borders to cut away: left+top+right+bottom. Its other form, WxH+X+Y, cuts the wrong part.
+    private void ShowView()
+    {
+        if (PictureSize() is not var (w, h)) return;
+        static int Even(double pixels) => (int)Math.Round(pixels / 2) * 2;
+        int left = Even(_view.X * w), top = Even(_view.Y * h), width = Even(_view.Width * w), height = Even(_view.Height * h);
+        _player!.CropGeometry = Zoomed
+            ? FormattableString.Invariant($"{left}+{top}+{Math.Max(0, w - left - width)}+{Math.Max(0, h - top - height)}") : null;
+    }
+
+    private bool CanSaveImage => !_savingImage && _file != null && Controls.IsEnabled && !_ended && _player is { VoutCount: > 0 };
+
+    private void PrepareVideoMenu(object sender, ContextMenuEventArgs e) => MenuSaveImage.IsEnabled = CanSaveImage;
+
+    // Keep the keys working, as after a click. Not if the menu closed because the user went to another window.
+    private void VideoMenuClosed(object sender, RoutedEventArgs e) => Dispatcher.BeginInvoke(() =>
+    {
+        if (!_closed && GetWindow(ClickLayer) is { IsActive: true }) Activate();
+    });
+
+    private async void SaveImage(object sender, RoutedEventArgs e)
+    {
+        if (!CanSaveImage) return;
+        var saving = SaveImageAsync();
+        SaveFiles.Track(saving);
+        await saving;
+    }
+
+    // Saves the frame in view as PNG. While zoomed, that is only the part in view.
+    private async Task SaveImageAsync()
+    {
+        var at = _clip.Start.AddMilliseconds(_player!.Time);
+        string stem = SaveFiles.Stem(_clip, at, ((MainWindow)Owner).Cameras.Select(c => c.Label));
+        // Taken before the folder is chosen, because the video may be playing. VLC would also read % and $ in a chosen path.
+        string picture = Path.Combine(Path.GetDirectoryName(_file)!, Guid.NewGuid().ToString("N") + ".png");
+        _savingImage = true;
+        try
+        {
+            if (!_player.TakeSnapshot(0, picture, 0, 0) || !File.Exists(picture)) Note(Ui.T("画像を保存できませんでした"));
+            else if (SaveFiles.CurrentFolder(this) is string folder)
+            {
+                await Task.Run(() => SaveFiles.PlaceImage(picture, folder, stem)); // A shared folder can be slow.
+                Note(Ui.T("画像を保存しました"));
+            }
+        }
+        catch (Exception problem) when (problem is IOException or UnauthorizedAccessException) { Note(SaveFiles.FolderProblem(problem)); }
+        finally
+        {
+            RemoveTemp(picture);
+            _savingImage = false;
+        }
     }
 
     // F maximizes the window, as its maximize button does, so the title bar and the seek bar stay in view.

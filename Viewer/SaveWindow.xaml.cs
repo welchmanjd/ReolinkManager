@@ -226,7 +226,7 @@ public partial class SaveWindow : Window
 
     private void Change(object sender, RoutedEventArgs e)
     {
-        if (SaveFiles.ChooseFolder(this, Ui.T("録画の保存先を選んでください")) is not string folder) return;
+        if (SaveFiles.ChooseFolder(this, Ui.T("保存先のフォルダを選んでください")) is not string folder) return;
         _folder = folder;
         Folder.Text = Ui.F($"保存先　{_folder}");
     }

@@ -57,10 +57,14 @@ public partial class CameraPanel : UserControl
     private int? _connectedSignal;
     private int? _batteryPercent;
     private WifiScan? _wifiScan;
-    private readonly DispatcherTimer _wakeTimer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private Stopwatch? _waking;
-    private string _wakeStage = "";
-    private string _afterWake = "";
+    private readonly DispatcherTimer _waitTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private long _waitedSince;
+    // The running update and its start, to show it again if a live view on the same wired camera is stopped first.
+    private (Func<int, string> Text, long Since)? _update;
+    private Func<int, string>? _waitText; // What the card waits for, from the seconds waited so far.
+    private string _wakeStage = ""; // Empty unless a battery camera is being woken.
+    private readonly Stopwatch _searched = new();
+    internal int SearchSeconds => (int)_searched.Elapsed.TotalSeconds;
     // While a battery camera is being woken: what to show, with the seconds waited so far. Other windows show it too.
     internal string? WakeText { get; private set; }
     // The text of the Wi-Fi and battery line, for checks.
@@ -74,7 +78,7 @@ public partial class CameraPanel : UserControl
     public CameraPanel()
     {
         InitializeComponent();
-        _wakeTimer.Tick += (_, _) => ShowWake();
+        _waitTimer.Tick += (_, _) => ShowWait();
     }
 
     internal void Setup(CameraInfo camera, string label, CancellationToken closing)
@@ -165,41 +169,52 @@ public partial class CameraPanel : UserControl
         Badge.Background = new SolidColorBrush(Color.FromRgb(20, 47, 61));
     }
 
-    /// <summary>Shows how long the app has waited for a sleeping battery camera, every second, until it connects.
-    /// Returns the handler for the stages that camera.py reports, or null for a wired camera.</summary>
-    private Action<string>? BeginWake(string afterWake)
+    /// <summary>Shows on the card what it waits for, with the seconds so far, until EndWait. A newer wait takes over.</summary>
+    private void BeginWait(Func<int, string> text, string wakeStage = "", long? since = null)
+    {
+        _waitedSince = since ?? Stopwatch.GetTimestamp();
+        _waitText = text;
+        _wakeStage = wakeStage;
+        _waitTimer.Start();
+        ShowWait();
+    }
+
+    /// <summary>Shows how long the app has waited for a sleeping battery camera, and goes on with the other text when
+    /// it has connected. Returns the handler for the stages that camera.py reports, or null for a wired camera.</summary>
+    private Action<string>? BeginWake(Func<int, string> afterWake)
     {
         if (!IsBattery) return null;
-        _waking = Stopwatch.StartNew();
-        _wakeStage = "connecting";
-        _afterWake = afterWake;
-        _wakeTimer.Start();
-        ShowWake();
+        BeginWait(afterWake, "connecting");
         return stage => Dispatcher.BeginInvoke(() =>
         {
-            if (_waking == null) return;
-            _wakeStage = stage;
-            if (stage == "connected") EndWake(connected: true); else ShowWake();
+            if (_wakeStage.Length == 0) return;
+            _wakeStage = stage == "connected" ? "" : stage;
+            ShowWait();
         });
     }
 
-    private void ShowWake()
+    private void ShowWait()
     {
-        if (_waking == null) return;
-        int seconds = (int)_waking.Elapsed.TotalSeconds;
-        WakeText = _wakeStage == "waiting" ? Ui.F($"接続中・省電力モードからの復帰を待っています（{seconds}秒）")
-            : Ui.F($"接続を開始しています（{seconds}秒）");
-        ShowBusy(WakeText);
-        Changed?.Invoke();
+        if (_waitText == null) return;
+        int seconds = (int)Stopwatch.GetElapsedTime(_waitedSince).TotalSeconds;
+        string? before = WakeText;
+        WakeText = _wakeStage switch
+        {
+            "" => null,
+            "waiting" => Ui.F($"接続中・省電力モードからの復帰を待っています（{seconds}秒）"),
+            _ => Ui.F($"接続を開始しています（{seconds}秒）")
+        };
+        ShowBusy(WakeText ?? _waitText(seconds));
+        if (WakeText != before) Changed?.Invoke();
     }
 
-    private void EndWake(bool connected)
+    private void EndWait()
     {
-        if (_waking == null) return;
-        _waking = null;
-        _wakeTimer.Stop();
+        _waitTimer.Stop();
+        _waitText = null;
+        _wakeStage = "";
+        if (WakeText == null) return;
         WakeText = null;
-        if (connected) ShowBusy(_afterWake);
         Changed?.Invoke();
     }
 
@@ -241,11 +256,12 @@ public partial class CameraPanel : UserControl
     private async Task UpdateCalendarAsync(DateOnly first)
     {
         _updating = SearchingCalendar = true;
+        _searched.Restart();
         CalendarError = null;
         SyncButtons();
         try
         {
-            Calendar = await CameraService.SearchCalendar(Key, first, _closing, BeginWake(Ui.T("カメラが応答しました。録画日を調べています…")));
+            Calendar = await CameraService.SearchCalendar(Key, first, _closing, BeginWake(s => Ui.F($"カメラが応答しました。録画日を調べています（{s}秒）")));
             if (Calendar.Unavailable is { Length: > 0 } unavailable)
                 CalendarError = Ui.F($"未取得 {unavailable.Length}か月");
         }
@@ -320,10 +336,10 @@ public partial class CameraPanel : UserControl
     }
 
     internal Task<DeviceSettings> ReadSettings(CancellationToken closed = default) =>
-        RunSettingsQuery(CameraService.ReadSettings, closed, Ui.T("カメラが応答しました。機器情報を読み取っています…"));
+        RunSettingsQuery(CameraService.ReadSettings, closed, s => Ui.F($"カメラが応答しました。機器情報を読み取っています（{s}秒）"));
 
     internal Task<WifiScan> ScanWifi(CancellationToken closed = default) =>
-        RunSettingsQuery(CameraService.ScanWifi, closed, Ui.T("カメラが応答しました。電波強度を確認しています…"));
+        RunSettingsQuery(CameraService.ScanWifi, closed, s => Ui.F($"カメラが応答しました。電波強度を確認しています（{s}秒）"));
 
     internal void ApplyWifiScan(WifiScan scan)
     {
@@ -395,7 +411,7 @@ public partial class CameraPanel : UserControl
     }
 
     /// <summary>closed is cancelled when the settings window closes, so the camera is free again soon.</summary>
-    private Task<T> RunSettingsQuery<T>(Func<string, CancellationToken, Action<string>?, Task<T>> read, CancellationToken closed, string afterWake)
+    private Task<T> RunSettingsQuery<T>(Func<string, CancellationToken, Action<string>?, Task<T>> read, CancellationToken closed, Func<int, string> afterWake)
     {
         if (!CanRefresh || _closing.IsCancellationRequested) throw new InvalidOperationException(Ui.T("カメラは使用中です"));
         var task = ReadSettingsAsync(read, closed, afterWake);
@@ -404,7 +420,7 @@ public partial class CameraPanel : UserControl
         return task;
     }
 
-    private async Task<T> ReadSettingsAsync<T>(Func<string, CancellationToken, Action<string>?, Task<T>> read, CancellationToken closed, string afterWake)
+    private async Task<T> ReadSettingsAsync<T>(Func<string, CancellationToken, Action<string>?, Task<T>> read, CancellationToken closed, Func<int, string> afterWake)
     {
         _updating = true;
         SyncButtons();
@@ -420,21 +436,26 @@ public partial class CameraPanel : UserControl
     /// <summary>After a camera task: stop showing the wait and put the still picture back.</summary>
     private void FinishBusy()
     {
-        EndWake(connected: false);
-        if (!Playing) ShowStill(RefreshError ?? _liveError);
+        // On a wired camera, a live view can have started meanwhile. Then the card shows that one's wait or picture.
+        if (!Playing)
+        {
+            EndWait();
+            ShowStill(RefreshError ?? _liveError);
+        }
         SyncButtons();
     }
 
     private async Task SearchHistoryAsync(DateOnly day)
     {
         _updating = SearchingHistory = true;
+        _searched.Restart();
         HistoryDay = day;
         HistoryClips = [];
         HistoryError = null;
         SyncButtons();
         try
         {
-            HistoryClips = await CameraService.SearchDay(Key, day, _closing, BeginWake(Ui.T("カメラが応答しました。録画を検索しています…")));
+            HistoryClips = await CameraService.SearchDay(Key, day, _closing, BeginWake(s => Ui.F($"カメラが応答しました。録画を検索しています（{s}秒）")));
             foreach (var clip in HistoryClips)
             {
                 clip.Location = Label;
@@ -460,7 +481,7 @@ public partial class CameraPanel : UserControl
             if (IsBattery && Playing) Stop();
             if (IsBattery) await Task.WhenAll(StreamTask, RefreshTask, _saving).WaitAsync(token);
             token.ThrowIfCancellationRequested();
-            return await CameraService.Download(clip, main, progress, token, BeginWake(Ui.T("カメラが応答しました。録画を読み込んでいます…")));
+            return await CameraService.Download(clip, main, progress, token, BeginWake(s => Ui.F($"カメラが応答しました。録画を読み込んでいます（{s}秒）")));
         }
         finally { FinishFetch(); }
     }
@@ -482,7 +503,7 @@ public partial class CameraPanel : UserControl
         SyncButtons();
         try
         {
-            return await CameraService.Download(clip, null, progress, token, BeginWake(Ui.T("カメラが応答しました。録画を読み込んでいます…")));
+            return await CameraService.Download(clip, null, progress, token, BeginWake(s => Ui.F($"カメラが応答しました。録画を読み込んでいます（{s}秒）")));
         }
         finally { FinishFetch(); }
     }
@@ -499,11 +520,13 @@ public partial class CameraPanel : UserControl
         _updating = true;
         TimedOut = false;
         RefreshError = _liveError = null;
-        if (!Playing) ShowBusy(stillOnly ? Ui.T("静止画を更新中…") : Ui.T("更新中…"));
+        Func<int, string> text = s => stillOnly ? Ui.F($"静止画を更新中（{s}秒）") : Ui.F($"更新中（{s}秒）");
+        _update = (text, Stopwatch.GetTimestamp());
+        if (!Playing) BeginWait(text);
         SyncButtons();
         try
         {
-            RefreshError = await CameraService.Refresh(Key, _closing, BeginWake(Ui.T("カメラが応答しました。取得しています…")), stillOnly);
+            RefreshError = await CameraService.Refresh(Key, _closing, BeginWake(s => Ui.F($"カメラが応答しました。取得しています（{s}秒）")), stillOnly);
             // A successful camera refresh is newer than a cached connected reading.
             if (RefreshError == null && !stillOnly) { _connectedSignal = null; _batteryPercent = null; }
             Reload();
@@ -514,6 +537,7 @@ public partial class CameraPanel : UserControl
         finally
         {
             _updating = false;
+            _update = null;
             FinishBusy();
         }
     }
@@ -542,8 +566,8 @@ public partial class CameraPanel : UserControl
         Frames = 0;
         Preview.Source = null;
         Hint.Text = "";
-        ShowBusy(Ui.T("接続中…"));
-        var stage = BeginWake(Ui.T("カメラが応答しました。映像を待っています…"));
+        BeginWait(s => Ui.F($"接続中（{s}秒）"));
+        var stage = BeginWake(s => Ui.F($"カメラが応答しました。映像を待っています（{s}秒）"));
         var (width, height) = CameraService.FrameSize(IsBattery);
         var video = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgr24, null);
         string? error = null;
@@ -555,7 +579,7 @@ public partial class CameraPanel : UserControl
                 video.WritePixels(new Int32Rect(0, 0, width, height), frame, width * 3, 0);
                 if (Frames++ == 0)
                 {
-                    EndWake(connected: false);
+                    EndWait();
                     Spin(false);
                     timer.Restart();
                     if (IsBattery) _live?.CancelAfter(TimeSpan.FromSeconds(LiveLimit));
@@ -573,12 +597,13 @@ public partial class CameraPanel : UserControl
         finally
         {
             TimedOut = IsBattery && Frames > 0 && token.IsCancellationRequested && !_manualStop && !_closing.IsCancellationRequested;
-            EndWake(connected: false);
+            EndWait();
             _windowStarted = false;
             _live?.Dispose();
             _live = null;
             _liveError = token.IsCancellationRequested ? null : error;
             ShowStill(_liveError ?? RefreshError);
+            if (_liveError == null && _update is var (text, since)) BeginWait(text, since: since);
             SyncButtons();
         }
     }

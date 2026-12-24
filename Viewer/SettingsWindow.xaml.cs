@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Threading;
 
 namespace ReolinkManager;
 
@@ -16,6 +18,8 @@ public partial class SettingsWindow : Window
     private WifiScan? _lastScan;
     private bool _reading, _scanning;
     private readonly CancellationTokenSource _closed = new();
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private readonly Stopwatch _waited = new();
 
     internal SettingsWindow(CameraPanel camera)
     {
@@ -29,28 +33,38 @@ public partial class SettingsWindow : Window
             Untested.Text = Ui.F($"動作未確認の機種です。動作を確認した機種は {CameraPanel.TestedModels} です。");
         }
         if (camera.IsBattery) ScanButton.Visibility = Visibility.Visible;
-        camera.Changed += ShowWake;
+        camera.Changed += ShowWait;
+        _timer.Tick += (_, _) => ShowWait();
         Closed += (_, _) =>
         {
-            camera.Changed -= ShowWake;
+            camera.Changed -= ShowWait;
+            _timer.Stop();
             // Stop what this window started. Otherwise the camera stays in use after the window is gone.
             _closed.Cancel();
         };
     }
 
-    // While the battery camera is being woken, show the seconds waited, so the window does not look stuck.
-    private void ShowWake()
+    // Show the seconds waited, so the window does not look stuck. A battery camera that is being woken has its own text.
+    private void ShowWait()
     {
-        if (_reading) Status.Text = _camera.WakeText ?? Ui.T("設定を取得しています…");
-        if (_scanning) WifiStatus.Text = _camera.WakeText ?? Ui.T("電波強度を確認しています…");
+        int seconds = (int)_waited.Elapsed.TotalSeconds;
+        if (_reading) Status.Text = _camera.WakeText ?? Ui.F($"設定を取得しています（{seconds}秒）");
+        if (_scanning) WifiStatus.Text = _camera.WakeText ?? Ui.F($"電波強度を確認しています（{seconds}秒）");
+    }
+
+    private void StartWait()
+    {
+        _waited.Restart();
+        _timer.Start();
+        ShowWait();
     }
 
     private async void Read(object sender, RoutedEventArgs e)
     {
         if (!ReloadButton.IsEnabled) return;
         ReloadButton.IsEnabled = ScanButton.IsEnabled = false;
-        Status.Text = Ui.T("設定を取得しています…");
         _reading = true;
+        StartWait();
         try
         {
             var settings = await _camera.ReadSettings(_closed.Token);
@@ -64,15 +78,15 @@ public partial class SettingsWindow : Window
             Status.Text = error is InvalidDataException ? error.Message : Ui.T("カメラの設定を取得できませんでした");
             SettingsTable.ItemsSource = null;
         }
-        finally { _reading = false; ReloadButton.IsEnabled = ScanButton.IsEnabled = true; }
+        finally { _reading = false; _timer.Stop(); ReloadButton.IsEnabled = ScanButton.IsEnabled = true; }
     }
 
     private async void Scan(object sender, RoutedEventArgs e)
     {
         ReloadButton.IsEnabled = ScanButton.IsEnabled = false;
         WifiStatus.Visibility = Visibility.Visible;
-        WifiStatus.Text = Ui.T("電波強度を確認しています…");
         _scanning = true;
+        StartWait();
         try
         {
             var scan = await _camera.ScanWifi(_closed.Token);
@@ -84,7 +98,7 @@ public partial class SettingsWindow : Window
             _scanning = false;
             WifiStatus.Text = error is InvalidDataException ? error.Message : Ui.T("電波強度を確認できませんでした");
         }
-        finally { _scanning = false; ReloadButton.IsEnabled = ScanButton.IsEnabled = true; }
+        finally { _scanning = false; _timer.Stop(); ReloadButton.IsEnabled = ScanButton.IsEnabled = true; }
     }
 
     internal void ShowWifiScan(WifiScan scan)

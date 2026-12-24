@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Input;
+using System.Windows.Threading;
 
 namespace ReolinkManager;
 
@@ -15,6 +16,7 @@ public partial class MainWindow : Window
     private PlayerWindow? _player;
     private SaveWindow? _save;
     private DateOnly? _historyDate;
+    private readonly DispatcherTimer _searchTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private bool _syncingAvailableDays;
     private sealed record AvailableDay(DateOnly Day, int? Count)
     {
@@ -52,6 +54,7 @@ public partial class MainWindow : Window
         _filter = AllFilter;
         RecordingDate.DisplayDateEnd = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(9)).Date;
         RecordingDate.SelectedDate = RecordingDate.DisplayDateEnd;
+        _searchTimer.Tick += (_, _) => ShowSearches();
         foreach (var camera in Cameras) camera.Changed += Sync;
         Sync();
     }
@@ -112,20 +115,18 @@ public partial class MainWindow : Window
         DisplayCalendar(selected);
         if (_historyDate == null)
         {
-            HistoryStatus.Text = "";
             Empty.Text = selected.Any(c => c.IndexTime == null) ? Ui.T("右上の更新ボタンで録画一覧を取得できます。")
                 : Ui.T("直近24時間に録画はありません。前の録画は日付を選んで検索できます。");
         }
         else
         {
-            HistoryStatus.Text = string.Join("　｜　", selected.Select(c => c.HistoryDay != _historyDate ? Ui.F($"{c.Label} 未検索")
-                : c.SearchingHistory ? Ui.F($"{c.Label} 検索中…") : c.HistoryError == null ? Ui.F($"{c.Label} {c.HistoryClips.Length:N0}件")
-                : $"{c.Label} {c.HistoryError}"));
             Empty.Text = searched.Length == selected.Length ? Ui.T("この日の録画はありません。")
                 : selected.Any(c => c.SearchingHistory && c.HistoryDay == _historyDate) ? Ui.T("録画を検索中…")
                 : Ui.T("検索済みの録画はありません。各カメラの検索状況を確認してください。");
         }
         Count.Text = Ui.F($"{list.Length:N0} 件");
+        ShowSearches();
+        _searchTimer.IsEnabled = Cameras.Any(c => c.SearchingHistory || c.SearchingCalendar);
         if (Cameras.Length == 0) Status.Text = Empty.Text = CalendarStatus.Text = "";
     }
 
@@ -149,10 +150,21 @@ public partial class MainWindow : Window
         OlderCalendarButton.IsEnabled = ready && selected.Any(c => c.Calendar?.Months.Count > 0);
         AvailableDays.IsEnabled = options.Length > 0 && !busy && selected.Any(c => c.CanRefresh)
             && !Cameras.Any(c => c.SearchingHistory);
+    }
+
+    // The two lines above the list. While a search runs, only these are written again, for the seconds waited.
+    private void ShowSearches()
+    {
+        var selected = SelectedCameras;
+        HistoryStatus.Text = _historyDate == null ? "" : string.Join("　｜　", selected.Select(c =>
+            c.HistoryDay != _historyDate ? Ui.F($"{c.Label} 未検索")
+                : c.SearchingHistory ? Ui.F($"{c.Label} 検索中（{c.SearchSeconds}秒）")
+                : c.HistoryError == null ? Ui.F($"{c.Label} {c.HistoryClips.Length:N0}件") : $"{c.Label} {c.HistoryError}"));
+        int days = AvailableDays.Items.Count;
         var status = selected.Where(c => c.SearchingCalendar || c.CalendarError != null)
-            .Select(c => c.Label + " " + (c.SearchingCalendar ? Ui.T("録画日を取得中…") : c.CalendarError)).ToArray();
+            .Select(c => c.Label + " " + (c.SearchingCalendar ? Ui.F($"録画日を取得中（{c.SearchSeconds}秒）") : c.CalendarError)).ToArray();
         CalendarStatus.Text = status.Length > 0 ? string.Join("　｜　", status)
-            : options.Length > 0 ? Ui.F($"録画がある日 {options.Length:N0}日")
+            : days > 0 ? Ui.F($"録画がある日 {days:N0}日")
             : selected.All(c => c.Calendar?.Months.Count > 0) ? Ui.T("取得した期間に録画はありません") : Ui.T("録画日を取得すると、ここから選べます");
     }
 
@@ -421,6 +433,7 @@ public partial class MainWindow : Window
         await Task.Yield();
         if (player != null) await player.Finished;
         if (save != null) await save.Finished;
+        await SaveFiles.ImagesPlaced;
         await Task.WhenAll(Cameras.SelectMany(c => new[] { c.StreamTask, c.RefreshTask }));
         _canClose = true;
         Close();

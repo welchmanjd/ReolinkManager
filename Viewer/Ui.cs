@@ -185,15 +185,15 @@ Pythonの環境（.venv フォルダ）がないか、壊れています。READM
 120秒待ちましたが、電池式カメラから応答がありませんでした。しばらくしてから、もう一度試してください。続く場合は、カメラの電源と、PCと同じネットワークにつながっているかを確認してください|Waited 120 seconds, but the battery camera did not respond. Try again later. If this continues, check that it is powered on and on the same network as this PC.
 接続を開始しています（{0}秒）|Connecting ({0} s)
 接続中・省電力モードからの復帰を待っています（{0}秒）|Connecting: waiting for the camera to wake from power saving ({0} s)
-カメラが応答しました。取得しています…|The camera answered. Getting data…
-カメラが応答しました。映像を待っています…|The camera answered. Waiting for video…
-カメラが応答しました。録画日を調べています…|The camera answered. Checking recording days…
-カメラが応答しました。機器情報を読み取っています…|The camera answered. Reading device information…
-カメラが応答しました。電波強度を確認しています…|The camera answered. Checking signal strength…
-カメラが応答しました。録画を検索しています…|The camera answered. Searching recordings…
-カメラが応答しました。録画を読み込んでいます…|The camera answered. Loading the recording…
+カメラが応答しました。取得しています（{0}秒）|The camera answered. Getting data ({0} s)
+カメラが応答しました。映像を待っています（{0}秒）|The camera answered. Waiting for video ({0} s)
+カメラが応答しました。録画日を調べています（{0}秒）|The camera answered. Checking recording days ({0} s)
+カメラが応答しました。機器情報を読み取っています（{0}秒）|The camera answered. Reading device information ({0} s)
+カメラが応答しました。電波強度を確認しています（{0}秒）|The camera answered. Checking signal strength ({0} s)
+カメラが応答しました。録画を検索しています（{0}秒）|The camera answered. Searching recordings ({0} s)
+カメラが応答しました。録画を読み込んでいます（{0}秒）|The camera answered. Loading the recording ({0} s)
 静止画を更新|Update image
-静止画を更新中…|Updating image…
+静止画を更新中（{0}秒）|Updating image ({0} s)
 このカメラの静止画を更新|Update this camera's snapshot
 静止画・録画一覧・機器情報をまとめて更新（電池式カメラは、起こす回数を減らすため）|Update the snapshot, recordings, and details together (a battery camera is woken as few times as possible)
 カメラの機器情報と設定を読み取る（変更はしません）|Read the camera's details and settings (nothing is changed)
@@ -207,7 +207,7 @@ Pythonの環境（.venv フォルダ）がないか、壊れています。READM
 元のパスをコピー|Copy the path on the SD card
 右上の更新ボタンで録画一覧を取得できます。|Use the refresh button at the top right to load recordings.
 外すと、読み取ったすべての項目を表示します（カメラには再接続しません）|Clear to show every value already read (the camera is not contacted again)
-電波強度を確認しています…|Checking the Wi-Fi signal…
+電波強度を確認しています（{0}秒）|Checking the Wi-Fi signal ({0} s)
 電池式カメラのUIDファイルを確認してください|Check the battery camera UID file
 電池式カメラのライブは3分で自動停止|Battery camera live view stops after 3 minutes
 電池式カメラのライブを停止してから更新してください|Stop the battery camera live view before refreshing
@@ -407,7 +407,7 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 更新できませんでした|Could not refresh
 更新時の電波強度・電池残量|Wi-Fi strength and battery level
 更新中|Refreshing
-更新中…|Refreshing…
+更新中（{0}秒）|Refreshing ({0} s)
 構成バージョン|Configuration version
 項目を検索|Search settings
 項目名の意味|Meaning
@@ -451,10 +451,10 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 静止画を更新できません|Could not refresh the snapshot
 赤外線ライト|Infrared lights
 接続先IPアドレス|Camera IP address
-接続中…|Connecting…
+接続中（{0}秒）|Connecting ({0} s)
 接続中のWi-Fi（SSID）|Connected Wi-Fi (SSID)
 設定|Settings
-設定を取得しています…|Reading settings…
+設定を取得しています（{0}秒）|Reading settings ({0} s)
 全時間帯（週168時間）|All hours (168 hours/week)
 速度|Speed
 対応機能（機器が返す値）|Capabilities (device values)
@@ -532,12 +532,12 @@ credentials.txt の ID と PASSWORD を、カメラのユーザー名とパス�
 録画日を取得|Find recording dates
 録画日を取得すると、ここから選べます|Find recording dates to select one here
 録画日を取得できませんでした|Could not find recording dates
-録画日を取得中…|Finding recording dates…
+録画日を取得中（{0}秒）|Finding recording dates ({0} s)
 {0}の更新に失敗しました。前回のデータが表示される場合があります。|Refresh failed for {0}. Previously cached data may still be visible.
 　残り {0}:{1:D2}|  {0}:{1:D2} left
 {0} 秒遅れ|{0} s behind
 {0} {1:N0}件|{0}: {1:N0} recordings
-{0} 検索中…|{0}: searching…
+{0} 検索中（{1}秒）|{0}: searching ({1} s)
 {0} 未検索|{0}: not searched
 {0}の機器情報と設定|{0} information and settings
 {0}　SDカード録画|{0} SD card recording
@@ -715,8 +715,11 @@ AI検知の対象|AI detection targets
 下の一覧にある録画のうち、保存先にまだ無いものをPCに保存します|Saves the recordings listed below to this PC, except those already in the save folder
 保存|Save
 録画の保存|Save recordings
-録画の保存先を選んでください|Choose a folder for saved recordings
-前の保存先が見つかりません。録画の保存先を選んでください|The previous save folder was not found. Choose a folder for saved recordings
+保存先のフォルダを選んでください|Choose a save folder
+前の保存先が見つかりません。保存先のフォルダを選んでください|The previous save folder was not found. Choose a save folder
+画像を保存|Save image
+画像を保存しました|Image saved
+画像を保存できませんでした|Could not save the image
 録画を保存しています|Saving recordings
 保存が終わりました|Saving finished
 保存を中止しました|Saving stopped

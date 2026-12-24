@@ -32,13 +32,20 @@ internal static class SaveFiles
     private sealed record Settings(string? SaveFolder);
     private static string? _folder;
 
+    /// <summary>Ends when no image is on its way to the folder any more. The app waits for it before it closes,
+    /// also for an image from a player window that is closed already.</summary>
+    internal static Task ImagesPlaced { get; private set; } = Task.CompletedTask;
+
+    internal static void Track(Task image) =>
+        ImagesPlaced = Task.WhenAll(ImagesPlaced, image.ContinueWith(_ => { }, TaskScheduler.Default));
+
     /// <summary>The folder chosen earlier. Without one, or if it is gone, the user chooses. Null: nothing was chosen.</summary>
     internal static string? CurrentFolder(Window owner)
     {
         _folder ??= CameraService.Load<Settings>(Local, SettingsFile)?.SaveFolder;
-        if (string.IsNullOrWhiteSpace(_folder)) return ChooseFolder(owner, Ui.T("録画の保存先を選んでください"));
+        if (string.IsNullOrWhiteSpace(_folder)) return ChooseFolder(owner, Ui.T("保存先のフォルダを選んでください"));
         return Directory.Exists(_folder) ? _folder
-            : ChooseFolder(owner, Ui.T("前の保存先が見つかりません。録画の保存先を選んでください"));
+            : ChooseFolder(owner, Ui.T("前の保存先が見つかりません。保存先のフォルダを選んでください"));
     }
 
     internal static string? ChooseFolder(Window owner, string title)
@@ -63,18 +70,33 @@ internal static class SaveFiles
     /// Otherwise the second of two recordings with the same name would look saved.</summary>
     internal static SaveItem[] Plan(Clip[] chosen, Clip[] listed, IEnumerable<string> labels)
     {
-        var shared = labels.Select(FileLabel).GroupBy(label => label, StringComparer.OrdinalIgnoreCase)
-            .Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var all = labels.ToArray();
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var wanted = new HashSet<Clip>(chosen, ReferenceEqualityComparer.Instance);
         return [.. listed.OrderBy(c => c.Start).ThenBy(c => c.Key, StringComparer.Ordinal).ThenBy(c => c.File, StringComparer.Ordinal)
             .Select(clip =>
             {
-                string label = FileLabel(clip.Location);
-                if (shared.Contains(label)) label += "_" + clip.Key;
-                string name = FormattableString.Invariant($"{clip.Start.ToOffset(TimeSpan.FromHours(9)):yyyy-MM-dd_HH-mm-ss}_{label}.mp4");
+                string name = Stem(clip, clip.Start, all) + ".mp4";
                 return new SaveItem(clip, name, twin: !used.Add(name));
             }).Where(item => wanted.Contains(item.Clip))];
+    }
+
+    /// <summary>The file name without its ending: a time in the recording and the camera's label.
+    /// Cameras that share a label also get their key.</summary>
+    internal static string Stem(Clip clip, DateTimeOffset at, IEnumerable<string> labels)
+    {
+        string label = FileLabel(clip.Location);
+        if (labels.Count(other => string.Equals(FileLabel(other), label, StringComparison.OrdinalIgnoreCase)) > 1) label += "_" + clip.Key;
+        return FormattableString.Invariant($"{at.ToOffset(TimeSpan.FromHours(9)):yyyy-MM-dd_HH-mm-ss}_{label}");
+    }
+
+    /// <summary>Moves an image into the folder under the first free name, because one second of video holds many frames.
+    /// The image is gone from its old place afterwards in any case.</summary>
+    internal static void PlaceImage(string file, string folder, string stem)
+    {
+        string target = Path.Combine(folder, stem + ".png");
+        for (int number = 2; File.Exists(target); number++) target = Path.Combine(folder, $"{stem}_{number}.png");
+        if (!Place(file, target, CancellationToken.None)) throw new IOException();
     }
 
     private static string FileLabel(string label) => string.Join("_", label.Split(Path.GetInvalidFileNameChars())).Trim();

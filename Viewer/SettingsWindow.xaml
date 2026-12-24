@@ -14,7 +14,7 @@
       <StackPanel>
         <TextBlock Name="Heading" FontSize="20" FontWeight="SemiBold"/>
         <TextBlock Name="Untested" Visibility="Collapsed" Foreground="#7A4B00" TextWrapping="Wrap"/>
-        <TextBlock Name="Status" Text="{ui:UiText '設定を取得しています…'}" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+        <TextBlock Name="Status" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
       </StackPanel>
     </DockPanel>
     <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
