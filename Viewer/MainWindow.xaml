@@ -39,12 +39,11 @@
                HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{StaticResource Muted}"/>
     <Border Grid.Row="2" Margin="18,0" Style="{StaticResource Card}" Padding="16,4,16,10">
       <Grid>
-        <Grid.RowDefinitions><RowDefinition Height="Auto" MinHeight="45"/><RowDefinition Height="42"/><RowDefinition Height="42"/><RowDefinition/></Grid.RowDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto" MinHeight="45"/><RowDefinition Height="42"/><RowDefinition/></Grid.RowDefinitions>
         <DockPanel>
           <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
             <TextBlock Text="{ui:UiText 'SDカードの録画'}" FontSize="17" FontWeight="Bold" VerticalAlignment="Center"/>
-            <TextBlock Name="RecordingPeriod" Text="{ui:UiText '直近24時間'}" Margin="16,0,10,0" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
-            <TextBlock Name="Count" FontWeight="Bold" Foreground="{StaticResource Accent}" VerticalAlignment="Center"/>
+            <TextBlock Name="Count" Margin="16,0,0,0" FontWeight="Bold" Foreground="{StaticResource Accent}" VerticalAlignment="Center"/>
             <Button Name="SaveButton" Content="{ui:UiText '表示中の録画を保存'}" Click="SaveShown" Padding="11,5" Margin="16,0,0,0"
                     ToolTip="{ui:UiText '下の一覧にある録画のうち、保存先にまだ無いものをPCに保存します'}"/>
           </StackPanel>
@@ -56,26 +55,21 @@
         </DockPanel>
         <DockPanel Grid.Row="1" Margin="0,0,0,8">
           <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
-            <Label Content="{ui:UiText '録画のある日'}" Target="{Binding ElementName=AvailableDays}" VerticalAlignment="Center"/>
-            <ComboBox Name="AvailableDays" Width="166" DisplayMemberPath="Label" VerticalAlignment="Center"
-                      SelectionChanged="AvailableDayChanged" AutomationProperties.Name="{ui:UiText '録画のある日'}"/>
-            <Button Name="CalendarButton" Content="{ui:UiText '録画日を取得'}" Click="LoadCalendar" Padding="10,5" Margin="8,0,0,0"/>
-            <Button Name="OlderCalendarButton" Content="{ui:UiText 'さらに前を探す'}" Click="LoadOlderCalendar" Padding="10,5" Margin="6,0,12,0"/>
-          </StackPanel>
-          <TextBlock Name="CalendarStatus" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                     ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-        </DockPanel>
-        <DockPanel Grid.Row="2" Margin="0,0,0,8">
-          <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
-            <Button Name="RecentButton" Content="{ui:UiText '最新24時間'}" Click="ShowRecent" Padding="11,5" Margin="0,0,12,0"/>
-            <Label Content="{ui:UiText '録画日'}" Target="{Binding ElementName=RecordingDate}" VerticalAlignment="Center"/>
-            <DatePicker Name="RecordingDate" Width="132" VerticalAlignment="Center" SelectedDateChanged="RecordingDateChanged"/>
-            <Button Name="SearchButton" Content="{ui:UiText 'この日を検索'}" Click="SearchDate" Padding="11,5" Margin="8,0,12,0"/>
+            <Button Name="EarlierDay" Content="◀" Click="ShowEarlierDay" Padding="10,5"
+                    ToolTip="{ui:UiText '前の日'}" AutomationProperties.Name="{ui:UiText '前の日'}"/>
+            <Button Name="DayButton" Click="OpenCalendar" Padding="11,5" Margin="6,0" MinWidth="138"
+                    ToolTip="{ui:UiText '日付を選ぶ'}"/>
+            <Button Name="LaterDay" Content="▶" Click="ShowLaterDay" Padding="10,5" Margin="0,0,12,0"
+                    ToolTip="{ui:UiText '次の日'}" AutomationProperties.Name="{ui:UiText '次の日'}"/>
           </StackPanel>
           <TextBlock Name="HistoryStatus" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                      ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
         </DockPanel>
-        <DataGrid Name="Table" Grid.Row="3" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" CanUserReorderColumns="False" PreviewKeyDown="RecordingKey"
+        <Popup Name="DayPopup" PlacementTarget="{Binding ElementName=DayButton}" Placement="Bottom" VerticalOffset="3" StaysOpen="False"
+               AllowsTransparency="True" PreviewKeyDown="CalendarKey">
+          <local:DayPicker x:Name="Picker"/>
+        </Popup>
+        <DataGrid Name="Table" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" CanUserReorderColumns="False" PreviewKeyDown="RecordingKey"
                   BorderThickness="0" HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E9EFF1"
                   RowHeight="32" ColumnHeaderHeight="30" Background="White" Foreground="{StaticResource Ink}" FontSize="13" SelectionMode="Single">
           <DataGrid.RowStyle>
@@ -132,7 +126,7 @@
             </DataGridTextColumn>
           </DataGrid.Columns>
         </DataGrid>
-        <TextBlock Name="Empty" Text="{ui:UiText '録画一覧がありません。上の更新ボタンで取得できます。'}" Grid.Row="3" Foreground="{StaticResource Muted}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        <TextBlock Name="Empty" Text="{ui:UiText '録画一覧がありません。上の更新ボタンで取得できます。'}" Grid.Row="2" Foreground="{StaticResource Muted}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
       </Grid>
     </Border>
     <DockPanel Grid.Row="3" Margin="24,0">

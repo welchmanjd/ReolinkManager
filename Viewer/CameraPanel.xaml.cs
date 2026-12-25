@@ -18,14 +18,16 @@ public partial class CameraPanel : UserControl
     internal string Key => Camera.Key;
     internal string Label => Title.Text;
     internal Clip[] Clips { get; private set; } = [];
-    internal DateTimeOffset? IndexTime { get; private set; }
+    internal DateTime? IndexTime { get; private set; }
     internal DateOnly? HistoryDay { get; private set; }
     internal Clip[] HistoryClips { get; private set; } = [];
     internal string? HistoryError { get; private set; }
-    internal bool SearchingHistory { get; private set; }
+    internal bool SearchingHistory => _searchingDay != null && _searchingDay == HistoryDay;
+    private DateOnly? _searchingDay; // Meanwhile, HistoryDay can be another day whose recordings are known.
     internal RecordingCalendar? Calendar { get; private set; }
     internal bool SearchingCalendar { get; private set; }
     internal string? CalendarError { get; private set; }
+    internal DateOnly? CalendarMonth { get; private set; } // The month last asked for. The error is about this one.
     internal int Frames { get; private set; }
     internal bool HasStill => _still != null;
     private BitmapImage? _still;
@@ -247,23 +249,23 @@ public partial class CameraPanel : UserControl
         RefreshTask = SearchHistoryAsync(day);
     }
 
-    internal void SearchCalendar(DateOnly first)
+    internal void SearchCalendar(DateOnly month)
     {
         if (!CanRefresh || _closing.IsCancellationRequested) return;
-        RefreshTask = UpdateCalendarAsync(first);
+        RefreshTask = UpdateCalendarAsync(month);
     }
 
-    private async Task UpdateCalendarAsync(DateOnly first)
+    private async Task UpdateCalendarAsync(DateOnly month)
     {
         _updating = SearchingCalendar = true;
         _searched.Restart();
+        CalendarMonth = month;
         CalendarError = null;
         SyncButtons();
         try
         {
-            Calendar = await CameraService.SearchCalendar(Key, first, _closing, BeginWake(s => Ui.F($"カメラが応答しました。録画日を調べています（{s}秒）")));
-            if (Calendar.Unavailable is { Length: > 0 } unavailable)
-                CalendarError = Ui.F($"未取得 {unavailable.Length}か月");
+            Calendar = await CameraService.SearchCalendar(Key, month, _closing, BeginWake(s => Ui.F($"カメラが応答しました。録画日を調べています（{s}秒）")));
+            if (Calendar.Unavailable is { Length: > 0 }) CalendarError = Ui.T("録画日を取得できませんでした");
         }
         catch (InvalidDataException e) { CalendarError = e.Message; }
         catch (Exception) { CalendarError = Ui.T("録画日を取得できませんでした"); }
@@ -472,35 +474,57 @@ public partial class CameraPanel : UserControl
         // On a wired camera, a live view can have started meanwhile. Then the card shows that one's wait or picture.
         if (!Playing)
         {
-            EndWait();
             ShowStill(RefreshError ?? _liveError);
+            EndWait(); // Last, because a search that waited for this can start here and shows its own wait.
         }
         SyncButtons();
     }
 
+    /// <summary>Shows the recordings of a day without asking the camera, if they are known: its list was fetched today, the
+    /// calendar told today that there are none, or the day is being searched already. Today itself can still get more.</summary>
+    internal bool ShowKnownDay(DateOnly day, DateOnly today)
+    {
+        var month = new DateOnly(day.Year, day.Month, 1);
+        bool none = Calendar?.Knows(month, today) == true && !Calendar.Months[RecordingCalendar.Key(month)].Contains(day);
+        var clips = day == _searchingDay ? [] : day >= today ? null : CameraService.FetchedDay(Key, day, today) ?? (none ? [] : null);
+        if (clips == null) return false;
+        SetHistory(day, clips);
+        return true;
+    }
+
+    private void SetHistory(DateOnly day, Clip[] clips, string? error = null)
+    {
+        foreach (var clip in clips)
+        {
+            clip.Location = Label;
+            clip.Key = Key;
+            clip.RecordingDay = day;
+        }
+        HistoryDay = day;
+        HistoryClips = clips;
+        HistoryError = error;
+    }
+
     private async Task SearchHistoryAsync(DateOnly day)
     {
-        _updating = SearchingHistory = true;
+        _updating = true;
+        _searchingDay = day;
         _searched.Restart();
-        HistoryDay = day;
-        HistoryClips = [];
-        HistoryError = null;
+        SetHistory(day, []);
         SyncButtons();
+        Clip[] clips = [];
+        string? error = null;
         try
         {
-            HistoryClips = await CameraService.SearchDay(Key, day, _closing, BeginWake(s => Ui.F($"カメラが応答しました。録画を検索しています（{s}秒）")));
-            foreach (var clip in HistoryClips)
-            {
-                clip.Location = Label;
-                clip.Key = Key;
-                clip.RecordingDay = day;
-            }
+            clips = await CameraService.SearchDay(Key, day, _closing, BeginWake(s => Ui.F($"カメラが応答しました。録画を検索しています（{s}秒）")));
         }
-        catch (InvalidDataException e) { HistoryError = e.Message; }
-        catch (Exception) { HistoryError = Ui.T("指定日の録画を検索できませんでした"); }
+        catch (InvalidDataException e) { error = e.Message; }
+        catch (Exception) { error = Ui.T("指定日の録画を検索できませんでした"); }
         finally
         {
-            _updating = SearchingHistory = false;
+            if (SearchingHistory) SetHistory(day, clips, error);
+            _updating = false;
+            _searchingDay = null;
             FinishBusy();
         }
     }
@@ -519,11 +543,11 @@ public partial class CameraPanel : UserControl
         finally { FinishFetch(); }
     }
 
-    /// <summary>Fetches a whole recording to save it. A battery camera takes one connection at a time,
-    /// so while it is in use this fails at once. It does not stop the live view.</summary>
+    /// <summary>Fetches a whole recording to save it. A battery camera takes one connection at a time. A search or an update
+    /// ends by itself, so this waits for it. During a live view or playback it fails at once and does not stop them.</summary>
     internal Task<string> FetchToSave(Clip clip, Action<int> progress, CancellationToken token)
     {
-        if (IsBattery && (Playing || _updating || _fetching > 0))
+        if (IsBattery && (Playing || _fetching > 0))
             throw new PlaybackDownloadException("busy", Ui.T("カメラは使用中です"));
         var task = FetchToSaveAsync(clip, progress, token);
         _saving = task.ContinueWith(_ => { }, TaskScheduler.Default);
@@ -536,6 +560,7 @@ public partial class CameraPanel : UserControl
         SyncButtons();
         try
         {
+            if (IsBattery) await RefreshTask.WaitAsync(token);
             return await CameraService.Download(clip, null, progress, token, BeginWake(s => Ui.F($"カメラが応答しました。録画を読み込んでいます（{s}秒）")));
         }
         finally { FinishFetch(); }

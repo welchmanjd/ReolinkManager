@@ -11,7 +11,7 @@ Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on
 ## Install and configure
 
 1. Install the Windows versions of the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), [Python 3.14](https://www.python.org/downloads/windows/), and 64-bit [VLC](https://www.videolan.org/vlc/download-windows.html). For VLC, choose "Installer for 64bit version" from the list next to the download button. Also download FFmpeg for Windows. `ffmpeg-release-essentials.zip` from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/), which the [official FFmpeg site](https://ffmpeg.org/download.html) links to, contains the required `ffmpeg.exe` and `ffprobe.exe`.
-2. Clone the source repository. From the project root, create the Python environment and build the viewer. The build creates the `app` directory.
+2. Clone the source repository. From the project root, create the Python environment and build the viewer. The build creates the `app` directory. A good place for the project is inside your own user folder (`C:\Users\<your name>`), where OneDrive or a similar service does not synchronize it. [Local data](#local-data) explains why.
 
    ```powershell
    py -3.14 -m venv .venv
@@ -70,6 +70,8 @@ Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on
    }
    ```
 
+   This viewer was tested with an administrator user of the cameras (Administrator), not with a standard user (User). According to [Reolink](https://support.reolink.com/articles/900000605423-Introduction-to-Admin-Account-and-User-Account/), a standard user can use live view and playback, but cannot change camera settings. The permissions differ slightly between models, and some battery-powered cameras do not support standard users. According to reolink_aio, the library used for the communication, some things need an administrator. If a function does not work, try an administrator user.
+
 5. For each battery-powered camera, save the UID on its own line in a file named after the camera's key, such as `.local/camera2.uid`. The UID has 16 characters, uppercase letters and digits. Find it below the QR code on the camera's label, or in the official app: tap the camera's gear icon and open Device Info ([Reolink's instructions](https://support.reolink.com/articles/900005185523-How-to-Find-the-UID-for-Your-Reolink-Device/)). Keep the UID as private as the password. The PC uses UDP port 48217. Further battery cameras use ports 48218, 48219, and so on, in the listed order. Other cameras connect over TCP port 9000. The viewer reads the UID of the other cameras when it first connects, and saves it in the same way. All of these files are local and unencrypted.
 
 6. Launch in English.
@@ -78,7 +80,9 @@ Reolink Manager is an unofficial read-only Windows viewer for Reolink cameras on
    .\app\ReolinkManager.exe --lang en
    ```
 
-   Use `--lang ja` or omit the language argument for Japanese. Dates and recording-day searches use Japan Standard Time (UTC+09:00) in both languages.
+   Use `--lang ja` or omit the language argument for Japanese.
+
+   The app shows the time of a recording exactly as the camera's own clock had it, and searches by day in the same way. The PC's clock decides what is today and the last 24 hours. Set the camera and the PC to the local time of the same place. Time zones other than Japan's were tested with a simulated camera only. A recording that was running when daylight saving time ended and the clock went back cannot be played or saved.
 
 ## When a camera's IP address changes
 
@@ -114,10 +118,12 @@ Other models can be configured, but they are untested. The viewer labels them "U
 - Play a recording with ▶, a double click, or Enter. In the player, click the video to pause or resume, and press F to maximize the player window or restore it. Space pauses or resumes, the left and right arrow keys move one second back or forward, and the period key (.) shows the next frame and stays paused. Esc closes the player.
   - Turn the mouse wheel over the video to zoom in or out around the mouse pointer, up to 8×. While zoomed in, drag to move the picture.
   - Right-click the video and choose **Save image** to save the frame in view as a PNG image. While zoomed in, only the part in view is saved. To save an exact frame, pause first. Images go to the same folder as saved recordings. The colors of a saved image can differ slightly from the player.
-- **Find recording dates** lists dates with recordings over the latest 12 months. Use **Find older dates** to go back in 12-month blocks. Select a recording to play it. The player starts at 4K when available and tries standard quality if needed.
+- **◀** and **▶** above the recording list show the recordings one day earlier or later. The date button between them opens a calendar to choose a day. Both search the selected cameras right away, including battery cameras. The list of a past day is fetched from a camera only once a day. If the calendar has shown that a camera has no recordings on that day, the camera is not asked.
+- Days with recordings are green in the calendar. For the month shown, the viewer finds these days automatically on cameras without a battery. For a battery camera, select **Check … too** in the calendar.
+- Select a recording to play it. The player starts at 4K when available and tries standard quality if needed.
 - **Save listed recordings** above the list saves all recordings in the list to this PC. To save just one, right-click it and choose **Save**. The first time, you choose the folder. To change it later, use **Change folder** in the save window.
   - The video and sound are saved as MP4 without re-encoding, in the quality that the camera recorded. The recordings on the camera's SD card are not changed.
-  - A file is named after the start of the recording (Japan time) and the camera, such as `2026-12-24_11-37-34_Entrance.mp4`. If two cameras share a label, the name from `cameras.json`, such as `camera1`, is added.
+  - A file is named after the start of the recording (by the camera's clock) and the camera, such as `2026-12-24_11-37-34_Entrance.mp4`. If two cameras share a label, the name from `cameras.json`, such as `camera1`, is added.
   - A recording whose file name is already in the folder counts as saved and is skipped. Nothing is overwritten. If you change a camera's label or rename a saved file, the same recording is saved again.
   - If the viewer detects that it cannot tell the recordings apart, it reports a failure and does not save the video. When a short recording follows almost immediately, its video may be included. No mixing was observed in the recordings tested on the RLC-810WA and Argus 3 Ultra.
 - **Device info** on a card shows the main values. Clear **Show main items only** to show the other fields too. Each row shows the original field, the field meaning, the current value, and whether a user can change it through the official app or another supported interface. Search by field name, meaning, or value. The viewer also explains fields that the official app does not describe, based on public projects and values from real cameras. "Inferred" marks a guessed meaning, "[Template]" marks default values for functions the camera lacks, and "[Invalid]" marks meaningless numbers. These fields and the unknown ones are hidden at first. Clear **Hide template, invalid, and unknown fields** as well to show every field. A dash marks a derived value or a field whose original name is unverified.
@@ -147,9 +153,36 @@ These findings come from developing this viewer with two RLC-810WA cameras and o
 
 ## Local data
 
-Keep `credentials.txt`, `.local/`, `output/`, other credentials, UIDs, and private screenshots out of the repository. The viewer writes cached snapshots and recording indexes under `output/`. Playback files are temporary and stored under `.local/playback/`. The folder for saved recordings is kept in `.local/viewer.json`, and the time and kind of a failed save in `.local/save-errors.log`. If the folder for saved recordings is synchronized, for example by OneDrive, the videos are also sent to the cloud. This viewer does not change camera settings or record continuously.
+Keep `credentials.txt`, `.local/`, `output/`, other credentials, UIDs, and private screenshots out of the repository. The viewer writes cached snapshots and recording indexes under `output/`. Playback files are temporary and stored under `.local/playback/`. The folder for saved recordings is kept in `.local/viewer.json`, and the time and kind of a failed save in `.local/save-errors.log`. When an exchange with a camera fails, the time, the action, how far it got and the names of the errors are noted in `.local/errors.log`, without IP addresses, UIDs or passwords. If the folder for saved recordings is synchronized, for example by OneDrive, the videos are also sent to the cloud. This viewer does not change camera settings or record continuously.
+
+The settings files are not encrypted, so anyone who can read the folder can read the camera passwords and UIDs.
+
+- A folder created directly on drive C can normally be read and changed from other accounts on the same PC.
+- Your own user folder normally cannot be read from other standard accounts. Administrators of the PC can read it.
+- In a folder that is synchronized, for example by OneDrive, the passwords and UIDs are also sent to the cloud.
 
 Run the local tests with `.\.venv\Scripts\python.exe -m unittest -v test_camera`. The tests do not require cameras or their configuration.
+
+## Source files
+
+This list is for people who read or change the code. The windows are written in C#, and the communication with the cameras in Python. The windows never talk to a camera directly. They start `camera.py` as a separate process. `camera.py` contains no command that changes camera settings.
+
+| File | Role |
+|---|---|
+| `camera.py` | Communication with the cameras: finding them, login, snapshots, live video, searching and receiving recordings, device information |
+| `extra_settings.py` | Reads device information that the official app does not show. Used by `camera.py` |
+| `test_camera.py` | Tests for `camera.py` and `extra_settings.py` |
+| `Viewer/App` | Start of the viewer, and the shared look |
+| `Viewer/CameraService.cs` | Starts `camera.py` and reads its results |
+| `Viewer/MainWindow`, `CameraPanel`, `DayPicker` | The main window, the card of a camera, the calendar |
+| `Viewer/LargeLive.cs`, `LiveZoom.cs` | High quality and zoom in the large live window |
+| `Viewer/PlayerWindow` | Playing recordings |
+| `Viewer/SaveWindow`, `SaveFiles.cs` | Saving recordings and images |
+| `Viewer/SettingsWindow`, `SettingFields.cs`, `SettingMeanings.cs` | The device information window, the original field names and whether they can be changed, the meanings of the fields |
+| `Viewer/FailureLog.cs` | Notes in `.local/errors.log` |
+| `Viewer/Ui.cs` | English for the Japanese text in the windows. When you add text to a window, add its translation here |
+
+A name without `.cs` stands for two files: the layout (`.xaml`) and the behavior (`.xaml.cs`).
 
 ## License
 

@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -15,13 +14,11 @@ public partial class MainWindow : Window
     private bool _canClose;
     private PlayerWindow? _player;
     private SaveWindow? _save;
-    private DateOnly? _historyDate;
+    private DateOnly? _historyDate; // Null shows the last 24 hours.
+    private readonly HashSet<CameraPanel> _unsearched = []; // Still to be searched for that day, once they are free.
+    // Asked for the month that the calendar shows. A failure is tried again when that month is opened again.
+    private readonly HashSet<CameraPanel> _daysAsked = [], _batteryAsked = [];
     private readonly DispatcherTimer _searchTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
-    private bool _syncingAvailableDays;
-    private sealed record AvailableDay(DateOnly Day, int? Count)
-    {
-        public string Label => Count is int count ? Ui.F($"{Day:yyyy/MM/dd}　{count:N0}件") : $"{Day:yyyy/MM/dd}";
-    }
     internal CameraPanel[] Cameras { get; }
     private readonly Button[] _cameraFilters;
     private CameraPanel[] Group => IncludeBattery.IsChecked == true || Cameras.All(c => c.IsBattery)
@@ -32,6 +29,8 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         MaxHeight = SystemParameters.WorkArea.Height;
+        DependencyPropertyDescriptor.FromProperty(System.Windows.Controls.Primitives.Popup.IsOpenProperty, DayPopup.GetType())
+            .AddValueChanged(DayPopup, CalendarOpenedOrClosed);
         Cameras = CameraService.Cameras.Select((camera, i) =>
         {
             var panel = new CameraPanel { Margin = new Thickness(6) };
@@ -52,8 +51,9 @@ public partial class MainWindow : Window
         NoCameras.Text = CameraService.NoCamerasText;
         NoCameras.Visibility = Cameras.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         _filter = AllFilter;
-        RecordingDate.DisplayDateEnd = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(9)).Date;
-        RecordingDate.SelectedDate = RecordingDate.DisplayDateEnd;
+        Picker.Picked += ShowDay;
+        Picker.MonthChanged += OpenMonth;
+        Picker.BatteryAsked += FindBatteryDays;
         _searchTimer.Tick += (_, _) => ShowSearches();
         foreach (var camera in Cameras) camera.Changed += Sync;
         Sync();
@@ -90,6 +90,8 @@ public partial class MainWindow : Window
             var names = string.Join(", ", errors);
             Status.Text = Ui.F($"{names}の更新に失敗しました。前回のデータが表示される場合があります。");
         }
+        SearchFreeCameras();
+        UpdateCalendar();
         Display();
     }
 
@@ -109,10 +111,9 @@ public partial class MainWindow : Window
         Empty.Visibility = list.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         SaveButton.IsEnabled = list.Length > 0 && _save is not { Saving: true };
         SaveMenu.IsEnabled = SaveButton.IsEnabled;
-        RecordingPeriod.Text = _historyDate is DateOnly day ? Ui.F($"{day:yyyy/MM/dd}（日本時間）") : Ui.T("直近24時間");
-        RecentButton.IsEnabled = _historyDate != null;
-        UpdateSearchButton();
-        DisplayCalendar(selected);
+        DayButton.Content = (_historyDate is DateOnly day ? DayPicker.DayText(day, Today) : Ui.T("直近24時間")) + "　▾";
+        EarlierDay.IsEnabled = DayButton.IsEnabled = Cameras.Length > 0;
+        LaterDay.IsEnabled = _historyDate != null;
         if (_historyDate == null)
         {
             Empty.Text = selected.Any(c => c.IndexTime == null) ? Ui.T("右上の更新ボタンで録画一覧を取得できます。")
@@ -121,105 +122,136 @@ public partial class MainWindow : Window
         else
         {
             Empty.Text = searched.Length == selected.Length ? Ui.T("この日の録画はありません。")
-                : selected.Any(c => c.SearchingHistory && c.HistoryDay == _historyDate) ? Ui.T("録画を検索中…")
+                : selected.Any(c => _unsearched.Contains(c) || c.SearchingHistory && c.HistoryDay == _historyDate) ? Ui.T("録画を検索中…")
                 : Ui.T("検索済みの録画はありません。各カメラの検索状況を確認してください。");
         }
         Count.Text = Ui.F($"{list.Length:N0} 件");
         ShowSearches();
         _searchTimer.IsEnabled = Cameras.Any(c => c.SearchingHistory || c.SearchingCalendar);
-        if (Cameras.Length == 0) Status.Text = Empty.Text = CalendarStatus.Text = "";
+        if (Cameras.Length == 0) Status.Text = Empty.Text = "";
     }
 
-    private void DisplayCalendar(CameraPanel[] selected)
-    {
-        var days = selected.SelectMany(c => (c.Calendar?.Months.Values.SelectMany(d => d) ?? []).Concat(
-                c.Clips.Select(clip => DateOnly.FromDateTime(clip.Start.ToOffset(TimeSpan.FromHours(9)).Date))))
-            .Distinct().OrderDescending();
-        var options = days.Select(day => new AvailableDay(day, selected.All(c =>
-            c.HistoryDay == day && !c.SearchingHistory && c.HistoryError == null)
-                ? selected.Sum(c => c.HistoryClips.Length) : null)).ToArray();
-        _syncingAvailableDays = true;
-        if (AvailableDays.ItemsSource is not AvailableDay[] old || !options.SequenceEqual(old))
-            AvailableDays.ItemsSource = options;
-        AvailableDays.SelectedItem = options.FirstOrDefault(d => d.Day == _historyDate);
-        _syncingAvailableDays = false;
-        bool busy = Cameras.Any(c => c.SearchingCalendar);
-        bool ready = !busy && selected.Any(c => c.CanRefresh);
-        CalendarButton.IsEnabled = ready;
-        CalendarButton.Content = selected.Any(c => c.Calendar?.Months.Count > 0) ? Ui.T("録画日を更新") : Ui.T("録画日を取得");
-        OlderCalendarButton.IsEnabled = ready && selected.Any(c => c.Calendar?.Months.Count > 0);
-        AvailableDays.IsEnabled = options.Length > 0 && !busy && selected.Any(c => c.CanRefresh)
-            && !Cameras.Any(c => c.SearchingHistory);
-    }
-
-    // The two lines above the list. While a search runs, only these are written again, for the seconds waited.
+    // The line above the list, and the calendar's. While a search runs, only these are written again, for the seconds waited.
     private void ShowSearches()
     {
-        var selected = SelectedCameras;
-        HistoryStatus.Text = _historyDate == null ? "" : string.Join("　｜　", selected.Select(c =>
-            c.HistoryDay != _historyDate ? Ui.F($"{c.Label} 未検索")
+        HistoryStatus.Text = _historyDate == null ? "" : string.Join("　｜　", SelectedCameras.Select(c =>
+            _unsearched.Contains(c) ? Ui.F($"{c.Label} 検索待ち")
+                : c.HistoryDay != _historyDate ? Ui.F($"{c.Label} 未検索")
                 : c.SearchingHistory ? Ui.F($"{c.Label} 検索中（{c.SearchSeconds}秒）")
                 : c.HistoryError == null ? Ui.F($"{c.Label} {c.HistoryClips.Length:N0}件") : $"{c.Label} {c.HistoryError}"));
-        int days = AvailableDays.Items.Count;
-        var status = selected.Where(c => c.SearchingCalendar || c.CalendarError != null)
-            .Select(c => c.Label + " " + (c.SearchingCalendar ? Ui.F($"録画日を取得中（{c.SearchSeconds}秒）") : c.CalendarError)).ToArray();
-        CalendarStatus.Text = status.Length > 0 ? string.Join("　｜　", status)
-            : days > 0 ? Ui.F($"録画がある日 {days:N0}日")
-            : selected.All(c => c.Calendar?.Months.Count > 0) ? Ui.T("取得した期間に録画はありません") : Ui.T("録画日を取得すると、ここから選べます");
+        if (DayPopup.IsOpen) DisplayCalendar();
     }
 
-    private static DateOnly CalendarMonth()
+    private static DateOnly Today => DateOnly.FromDateTime(DateTime.Now);
+
+    /// <summary>Shows the recordings of a day, or of the last 24 hours. Cameras whose recordings are not known are searched.</summary>
+    private void ShowDay(DateOnly? day)
     {
-        var today = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(9));
-        return new DateOnly(today.Year, today.Month, 1);
+        DayPopup.IsOpen = false;
+        _historyDate = day;
+        _unsearched.Clear();
+        SearchLater(SelectedCameras);
+        Sync();
     }
 
-    private void LoadCalendar(object sender, RoutedEventArgs e)
+    // Before the last 24 hours comes yesterday. Days without recordings are not left out, because it is not known for all cameras.
+    private void ShowEarlierDay(object sender, RoutedEventArgs e) => ShowDay((_historyDate ?? Today).AddDays(-1));
+
+    private void ShowLaterDay(object sender, RoutedEventArgs e) =>
+        ShowDay(_historyDate?.AddDays(1) is DateOnly day && day < Today ? day : null);
+
+    private void SearchLater(IEnumerable<CameraPanel> cameras)
     {
-        foreach (var camera in SelectedCameras) camera.SearchCalendar(CalendarMonth().AddMonths(-11));
+        if (_historyDate != null) _unsearched.UnionWith(cameras);
     }
 
-    private void LoadOlderCalendar(object sender, RoutedEventArgs e)
+    /// <summary>A camera is searched as soon as it is free. If another day is chosen meanwhile, only that one is searched, so
+    /// a battery camera that is still waking up does not hold up the way to the next day. One that the filter hides is not
+    /// searched until it is shown again.</summary>
+    private void SearchFreeCameras()
     {
-        foreach (var camera in SelectedCameras)
+        if (_historyDate is not DateOnly day || _closing.IsCancellationRequested) return;
+        foreach (var camera in SelectedCameras.Where(_unsearched.Contains).ToArray())
+            if (camera.ShowKnownDay(day, Today)) _unsearched.Remove(camera);
+            else if (IsFree(camera) && _unsearched.Remove(camera)) camera.SearchHistory(day);
+    }
+
+    // A battery camera takes one connection at a time, so its recordings that are being saved come first.
+    private bool IsFree(CameraPanel camera) => camera.CanRefresh && !(camera.IsBattery && _save?.Needs(camera) == true);
+
+    private void OpenCalendar(object sender, RoutedEventArgs e)
+    {
+        Picker.ShowMonthOf(_historyDate ?? Today);
+        DayButton.IsHitTestVisible = false; // A click on it closes the calendar. It must not open it again.
+        DayPopup.IsOpen = true;
+        OpenMonth();
+        Picker.Focus();
+    }
+
+    private void OpenMonth()
+    {
+        _daysAsked.Clear();
+        _batteryAsked.Clear();
+        UpdateCalendar();
+    }
+
+    // After the click that closed it. Popup.Closed is too late: it waits until the window has nothing else to do.
+    private void CalendarOpenedOrClosed(object? sender, EventArgs e) =>
+        Dispatcher.BeginInvoke(() => DayButton.IsHitTestVisible = !DayPopup.IsOpen);
+
+    private void CalendarKey(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        e.Handled = true;
+        DayPopup.IsOpen = false;
+        DayButton.Focus();
+    }
+
+    private void FindBatteryDays()
+    {
+        foreach (var camera in SelectedCameras.Where(c => c.IsBattery))
         {
-            var oldest = camera.Calendar?.Months.Keys.Order().FirstOrDefault();
-            if (DateOnly.TryParseExact(oldest + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out var month) && month.Year > 1)
-                camera.SearchCalendar(month.AddMonths(-12));
+            _batteryAsked.Add(camera);
+            _daysAsked.Remove(camera);
         }
+        UpdateCalendar();
     }
 
-    private void AvailableDayChanged(object sender, SelectionChangedEventArgs e)
+    // Opening the calendar asks the cameras for the month it shows. A battery camera is asked only after a click.
+    private bool WantsDays(CameraPanel camera) => camera.Calendar?.Knows(Picker.Month, Today) != true
+        && !_daysAsked.Contains(camera) && (!camera.IsBattery || _batteryAsked.Contains(camera));
+
+    private void UpdateCalendar()
     {
-        if (_syncingAvailableDays || AvailableDays.SelectedItem is not AvailableDay option) return;
-        RecordingDate.SelectedDate = option.Day.ToDateTime(TimeOnly.MinValue);
-        SearchDate(sender, e);
+        if (!DayPopup.IsOpen || _closing.IsCancellationRequested) return;
+        foreach (var camera in SelectedCameras.Where(c => WantsDays(c) && IsFree(c)).ToArray())
+            if (camera.CanRefresh && _daysAsked.Add(camera)) camera.SearchCalendar(Picker.Month);
+        DisplayCalendar();
     }
 
-    private void UpdateSearchButton()
+    private void DisplayCalendar()
     {
-        SearchButton.IsEnabled = RecordingDate.SelectedDate is DateTime value && value <= RecordingDate.DisplayDateEnd
-            && SelectedCameras.Any(c => c.CanRefresh) && !Cameras.Any(c => c.SearchingHistory || c.SearchingCalendar);
-    }
-
-    private void RecordingDateChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_filter != null) UpdateSearchButton();
-    }
-
-    private void SearchDate(object sender, RoutedEventArgs e)
-    {
-        if (!SearchButton.IsEnabled || RecordingDate.SelectedDate is not DateTime value) return;
-        _historyDate = DateOnly.FromDateTime(value);
-        foreach (var panel in SelectedCameras) panel.SearchHistory(_historyDate.Value);
-        Display();
-    }
-
-    private void ShowRecent(object sender, RoutedEventArgs e)
-    {
-        _historyDate = null;
-        Display();
+        var month = Picker.Month;
+        var selected = SelectedCameras;
+        string Names(IEnumerable<CameraPanel> cameras) => string.Join(Ui.English ? ", " : "・", cameras.Select(c => c.Label));
+        bool Searching(CameraPanel c) => c.SearchingCalendar && c.CalendarMonth == month;
+        var known = selected.Where(c => c.Calendar?.CheckedOn(month) != null).ToArray();
+        var days = known.SelectMany(c => c.Calendar!.Months[RecordingCalendar.Key(month)].Concat(
+            c.Clips.Select(clip => DateOnly.FromDateTime(clip.Start)))).ToHashSet();
+        var searching = selected.Where(Searching).ToArray();
+        var waiting = selected.Where(c => !Searching(c) && WantsDays(c)).ToArray();
+        var lines = new List<string>();
+        if (known.Length > 0) lines.Add(Ui.F($"緑の日：{Names(known)}に録画があります"));
+        if (searching.Length > 0) lines.Add(Ui.F($"{Names(searching)}の録画日を調べています（{searching.Max(c => c.SearchSeconds)}秒）"));
+        if (waiting.Length > 0) lines.Add(Ui.F($"{Names(waiting)}の録画日は、今の操作が終わったら調べます"));
+        lines.AddRange(selected.Where(c => c.CalendarError != null && c.CalendarMonth == month && !waiting.Contains(c))
+            .Select(c => $"{c.Label} {c.CalendarError}"));
+        var battery = selected.Where(c => c.IsBattery && c.Calendar?.Knows(month, Today) != true
+            && !searching.Contains(c) && !waiting.Contains(c)).ToArray();
+        Picker.Display(Today, _historyDate, known.Length > 0 ? days : null, string.Join("\n", lines),
+            string.Join("\n", battery.Select(c => c.Calendar?.CheckedOn(month) is DateOnly day
+                ? Ui.F($"{c.Label}は{DayPicker.DayText(day, Today)}に確認") : Ui.F($"{c.Label}は未確認"))),
+            battery.Length == 0 ? "" : selected.All(c => c.IsBattery) ? Ui.F($"{Names(battery)}を調べる") : Ui.F($"{Names(battery)}も調べる"));
     }
 
     internal CameraPanel VerificationCamera(bool battery) => Cameras.LastOrDefault(c => c.IsBattery == battery) ?? Cameras[^1];
@@ -228,19 +260,16 @@ public partial class MainWindow : Window
     {
         var camera = VerificationCamera(battery: !byDate);
         _cameraFilters[Array.IndexOf(Cameras, camera)].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        if (byDate)
+        if (!byDate)
         {
-            RecordingDate.SelectedDate = day.ToDateTime(TimeOnly.MinValue);
-            SearchButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        }
-        else
-        {
-            CalendarButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var month = new DateOnly(day.Year, day.Month, 1);
+            camera.SearchCalendar(month);
             await camera.RefreshTask;
-            if (AvailableDays.ItemsSource is not AvailableDay[] options || options.FirstOrDefault(d => d.Day == day) is not { } option)
+            if (camera.Calendar?.Months.GetValueOrDefault(RecordingCalendar.Key(month))?.Contains(day) != true)
                 throw new InvalidOperationException(camera.CalendarError ?? "The recording day was not listed");
-            AvailableDays.SelectedItem = option;
         }
+        ShowDay(day);
+        if (camera.RefreshTask.IsCompleted) camera.SearchHistory(day); // The list was known, but this is to check the camera.
         await camera.RefreshTask;
         if (camera.HistoryError != null) throw new InvalidOperationException(camera.HistoryError);
         if (_historyDate != day || Table.ItemsSource is not Clip[] clips || clips.Length == 0
@@ -252,7 +281,9 @@ public partial class MainWindow : Window
     private void Filter(object sender, RoutedEventArgs e)
     {
         _filter = (Button)sender;
-        Display();
+        // Also search the cameras that were not selected when the day was chosen, and try again those that failed.
+        SearchLater(SelectedCameras.Where(c => c.HistoryDay != _historyDate || c.HistoryError != null));
+        Sync();
     }
 
     private void OnSelection(object sender, RoutedEventArgs e) => Sync();
@@ -297,7 +328,7 @@ public partial class MainWindow : Window
         if (SaveFiles.CurrentFolder(this) is not string folder) return;
         _save?.Close();
         var window = new SaveWindow(SaveFiles.Plan(chosen, listed, Cameras.Select(c => c.Label)), Cameras, folder, _closing.Token) { Owner = this };
-        window.Changed += Display;
+        window.Changed += Sync;
         window.Closed += (_, _) => { if (_save == window) _save = null; };
         _save = window;
         window.Show();
@@ -424,6 +455,7 @@ public partial class MainWindow : Window
         e.Cancel = true;
         if (_closing.IsCancellationRequested) return;
         _closing.Cancel();
+        DayPopup.IsOpen = false;
         var player = _player;
         var save = _save;
         player?.Close();

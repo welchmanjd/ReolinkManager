@@ -83,11 +83,11 @@ internal static class SaveFiles
 
     /// <summary>The file name without its ending: a time in the recording and the camera's label.
     /// Cameras that share a label also get their key.</summary>
-    internal static string Stem(Clip clip, DateTimeOffset at, IEnumerable<string> labels)
+    internal static string Stem(Clip clip, DateTime at, IEnumerable<string> labels)
     {
         string label = FileLabel(clip.Location);
         if (labels.Count(other => string.Equals(FileLabel(other), label, StringComparison.OrdinalIgnoreCase)) > 1) label += "_" + clip.Key;
-        return FormattableString.Invariant($"{at.ToOffset(TimeSpan.FromHours(9)):yyyy-MM-dd_HH-mm-ss}_{label}");
+        return FormattableString.Invariant($"{at:yyyy-MM-dd_HH-mm-ss}_{label}");
     }
 
     /// <summary>Moves an image into the folder under the first free name, because one second of video holds many frames.

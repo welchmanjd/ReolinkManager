@@ -474,5 +474,7 @@ public partial class SettingsWindow : Window
         view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(SettingRow.Group)));
         ApplyFilter(view);
         SettingsTable.ItemsSource = view;
+        // Hidden until now. Before the first rows, the table squeezes its headers to a letter each.
+        SettingsTable.HeadersVisibility = DataGridHeadersVisibility.Column;
     }
 }

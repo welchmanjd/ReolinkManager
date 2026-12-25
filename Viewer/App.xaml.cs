@@ -81,8 +81,8 @@ public partial class App : Application
             if (args[0] != "--verify") await window.VerifyLiveAsync(args[0] == "--verify-all");
             var details = cameras.Select(c => $"{c.Key}: {c.Clips.Length} records, {c.Frames} live frames").ToArray();
             foreach (var c in cameras) c.Preview.Source = null;
-            window.Table.ItemsSource = Enumerable.Range(0, 9).Select(i => new Clip(DateTimeOffset.Now.AddMinutes(-i-1),
-                DateTimeOffset.Now.AddMinutes(-i-1).AddSeconds(28), 28, 13300000, $"sample_{i:D3}.mp4")
+            window.Table.ItemsSource = Enumerable.Range(0, 9).Select(i => new Clip(DateTime.Now.AddMinutes(-i-1),
+                DateTime.Now.AddMinutes(-i-1).AddSeconds(28), 28, 13300000, $"sample_{i:D3}.mp4")
                 { Location = cameras[i % cameras.Length].Label }).ToArray();
             var root = (FrameworkElement)window.Content;
             for (int i = 0; i < 3; ++i)

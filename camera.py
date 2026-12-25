@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import ctypes
+import errno
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -25,6 +26,7 @@ from reolink_aio.api import Host, ConnectionEnum
 from reolink_aio.baichuan import udp_protocol as udp, xmls
 from reolink_aio.baichuan.media_decoder import MAGIC_AUDIO, MAGIC_STREAM_HEADER, MAGIC_VIDEO, MAGICS, MediaStream
 from reolink_aio.exceptions import CredentialsInvalidError, ReolinkConnectionError, ReolinkError
+from reolink_aio.utils import reolink_time_to_datetime
 
 ROOT = Path(__file__).resolve().parent
 sys.path.append(str(ROOT))  # The viewer starts Python in isolated mode, which leaves out this folder.
@@ -33,6 +35,7 @@ import extra_settings  # noqa: E402
 LOCAL = ROOT / '.local'
 # Models tested with this program, and whether each one runs on a battery. Keep in step with CameraService.cs.
 SUPPORTED_MODELS = {'RLC-810WA': False, 'Argus 3 Ultra': True}
+FFMPEG_DRIVE_FULL = (1 << 32) - errno.ENOSPC  # Its exit code is the error number below zero, which Windows shows like this.
 BATTERY_PORT = 48217  # PC side only. Each further battery camera uses the next port.
 # A sleeping battery camera can take a long time to answer: 6 s and 52 s were measured on the same camera.
 WAKE_LIMIT = 120  # seconds of trying before giving up
@@ -87,7 +90,6 @@ BATTERY_WIFI_SSID = CAMERA_CONFIG.get('battery_wifi_ssid') or ''
 # The two lines to read from it: the placeholder in credentials.example.txt, the way it is written there, and the older way.
 LOGIN_LINES = (('ID', (r'^User name(?: / ユーザー名)?: "([^\r\n]+)"[ \t]*$', r'ユーザー名は「([^\r\n]+)」[。 \t]*$')),
                ('PASSWORD', (r'^Password(?: / パスワード)?: "([^\r\n]+)"[ \t]*$', r'パスワードは「([^\r\n]+)」[。 \t]*$')))
-JST = timezone(timedelta(hours=9))
 # Device responses, identifiers, credentials and images must never reach the log.
 logging.disable(logging.CRITICAL)
 
@@ -197,12 +199,28 @@ def credentials(key):
 
 
 def report(stage):
-    """Tell the viewer how far a battery connection got: connecting, waiting or connected.
+    """Tell the viewer how far this got: connecting, waiting for a battery camera to wake up, connected or ready.
 
-    Connected means that the camera answered. The login and the check of its name and model come after that.
+    Connected means that the camera answered. Ready is after the login and the check of its name and model. For a wired
+    camera, connected is reported only if the login fails, and searching if it is then looked for by its UID.
     These lines start with @, so the viewer can tell them from the error code, which comes last.
     """
     print(f'@{stage}', file=sys.stderr, flush=True)
+
+
+def explain(exc):
+    """Report the kinds of the errors behind this one, for the viewer's log. Returns the error code.
+
+    Only names and numbers. The texts of the errors can hold an address.
+    """
+    kinds, seen = [], exc
+    while seen is not None and len(kinds) < 4:
+        number = next((value for name in ('rspCode', 'winerror', 'errno')
+                       if isinstance(value := getattr(seen, name, None), int)), None)
+        kinds.append(type(seen).__name__ + ('' if number is None else f':{number}'))
+        seen = seen.__cause__ or seen.__context__
+    report('failed ' + '<'.join(kinds))
+    return error_code(exc)
 
 
 def keep_receiving(sock):
@@ -392,6 +410,8 @@ def error_code(exc):
         return 'battery_unavailable'
     if isinstance(exc, OSError) and getattr(exc, 'winerror', 0) == 10048:
         return 'busy'
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return 'disk_full'
     if isinstance(exc, (ReolinkConnectionError, ConnectionError)):
         return 'connection'
     if isinstance(exc, TimeoutError):
@@ -423,11 +443,17 @@ async def leave(client, battery):
 
 async def log_in(client, spec):
     bc = client.baichuan
-    async with asyncio.timeout(13):
-        await bc.login()
-        info = await bc.get_info()
-        if (spec.model and info.get('type') != spec.model) or (spec.name and info.get('name') not in (None, '', spec.name)):
-            raise WrongDevice
+    try:
+        async with asyncio.timeout(13):
+            await bc.login()
+            info = await bc.get_info()
+    except Exception:
+        # The login opens a wired connection too. This tells which of the two failed.
+        if not spec.battery and getattr(getattr(bc, '_connection', None), '_transport', None) is not None:
+            report('connected')
+        raise
+    if (spec.model and info.get('type') != spec.model) or (spec.name and info.get('name') not in (None, '', spec.name)):
+        raise WrongDevice
     return info
 
 
@@ -473,9 +499,12 @@ async def open_wired(address, spec, login, uid, confirmed=False):
 async def connect_wired(key, spec, login):
     """Use the known address. Only if that fails, look for the camera by the UID saved from an earlier connection."""
     uid, address = stored_uid(key), known_address(key, spec)
+    report('connecting')
     try:
         client, info, actual = await open_wired(address, spec, login, uid)
     except (ReolinkError, OSError, TimeoutError, WrongDevice) as e:
+        if uid:
+            report('searching')
         found = await find_by_uid(uid, address) if uid else None
         # Only the camera with this UID answers the search. So an answer from the same address confirms that one.
         confirmed = found == address and isinstance(e, UidUnconfirmed)
@@ -501,6 +530,7 @@ async def camera(key):
         raise CameraConfigError
     client, info = await (open_battery if spec.battery else connect_wired)(key, spec, credentials(key))
     try:
+        report('ready')
         yield client, info
     finally:
         await leave(client, spec.battery)
@@ -532,10 +562,11 @@ async def describe(client, info, spec):
             elif label == 'battery':
                 result[label] = client.battery_percentage(0)
             elif label == 'clock':
-                observed = client.time()
-                if observed is not None:
-                    result[label] = observed.isoformat(timespec='seconds')
-                    result['clock_offset_seconds'] = round((observed - datetime.now(JST)).total_seconds()) if observed.tzinfo else None
+                # Not client.time(): there the difference from the PC is reversed.
+                observed = reolink_time_to_datetime(client._time_settings['Time'])
+                offset = round((observed - datetime.now()).total_seconds())
+                result[label] = observed.isoformat(timespec='seconds')
+                result['clock_offset_seconds'] = offset if abs(offset) >= 10 else 0
             elif label == 'encoding':
                 result[label] = {s: {'fps': client.frame_rate(0, s), 'kbps': client.bit_rate(0, s)}
                                  for s in ('main', 'sub')}
@@ -584,19 +615,28 @@ async def snapshot(client, folder):
     return detail
 
 
+def camera_time(moment):
+    """A time of a recording as the camera's own clock shows it, which is also how the camera is asked for it.
+
+    Never convert it to another time zone. The library knows the zone of the camera only in some cases, and can have
+    the wrong days for daylight saving time. What is today comes from the clock of the PC, on the same network.
+    """
+    return moment.replace(tzinfo=None)
+
+
 async def recordings(client, folder, hours=24, day=None):
-    end = datetime.now(JST).replace(microsecond=0)
+    end = datetime.now().replace(microsecond=0)
     start = end - timedelta(hours=hours)
     destination = folder / 'recordings.json'
     if day is not None:
-        start = datetime.combine(day, time.min, JST)
+        start = datetime.combine(day, time.min)
         end = min(end, start + timedelta(days=1, seconds=-1))
         destination = folder / f'recordings-{day.isoformat()}.json'
     clips = await client.baichuan.search_vod_files(0, start, end, 'main')
-    rows = [{'start': c.start_time.isoformat(), 'end': c.end_time.isoformat(),
+    rows = [{'start': camera_time(c.start_time).isoformat(), 'end': camera_time(c.end_time).isoformat(),
              'seconds': int(c.duration.total_seconds()), 'bytes': c.size, 'file': c.file_name}
             for c in sorted(clips, key=lambda c: c.start_time, reverse=True)
-            if day is None or c.start_time.astimezone(JST).date() == day]
+            if day is None or c.start_time.date() == day]
     meta = {'start': start.isoformat(), 'end': end.isoformat(), 'count': len(rows)}
     save_local(destination, json.dumps(dict(meta, clips=rows), indent=2).encode())
     return meta
@@ -608,42 +648,47 @@ def shift_month(day, offset):
 
 
 async def recording_calendar(client, folder, first_month, month_count):
-    now = datetime.now(JST)
+    """List the days with recordings, also of the months asked for earlier. checked tells when each month was asked for.
+
+    The viewer decides when to ask again. Files of earlier versions have no checked.
+    """
+    now = datetime.now()
     path = folder / 'recording-days.json'
     try:
-        months = json.loads(path.read_bytes())['months']
+        stored = json.loads(path.read_bytes())
+        months, checked = stored['months'], stored.get('checked', {})
     except (OSError, ValueError, KeyError):
-        months = {}
+        months, checked = {}, {}
     unavailable = []
     for offset in range(month_count - 1, -1, -1):
         month = shift_month(first_month, offset)
         if month > now.date():
             continue
         month_key = month.strftime('%Y-%m')
-        if month_key in months and month != shift_month(now.date(), 0):
-            continue
-        start = datetime.combine(month, time.min, JST)
-        end = min(now, datetime.combine(shift_month(month, 1), time.min, JST) - timedelta(seconds=1))
+        start = datetime.combine(month, time.min)
+        end = min(now, datetime.combine(shift_month(month, 1), time.min) - timedelta(seconds=1))
         try:
             async with asyncio.timeout(5):
                 result = await client.baichuan.search_vod_days(0, start, end)
             if not result:
                 raise ValueError('missing month response')
             months[month_key] = sorted({d.isoformat() for calendar in result for d in calendar if start.date() <= d <= end.date()})
-            save_local(path, json.dumps({'months': months}, indent=2).encode())
-        except Exception:
+            checked[month_key] = now.date().isoformat()
+            save_local(path, json.dumps({'months': months, 'checked': checked}, indent=2).encode())
+        except Exception as e:
+            explain(e)
             unavailable.append(month_key)
             if len(unavailable) >= 3:
                 # Keep the requested range explicit even when a device stops answering.
                 unavailable.extend(shift_month(first_month, i).strftime('%Y-%m') for i in range(offset)
                                    if shift_month(first_month, i).strftime('%Y-%m') not in months)
                 break
-    return {'months': months, 'unavailable': unavailable}
+    return {'months': months, 'checked': checked, 'unavailable': unavailable}
 
 
 async def read_settings(client, info, spec):
     bc = client.baichuan
-    result = {'checked_at': datetime.now(JST).isoformat(timespec='seconds'),
+    result = {'checked_at': datetime.now().astimezone().isoformat(timespec='seconds'),
               'values': {}, 'errors': {}, 'uninterpreted': {}}
     values = result['values']
     overview = await describe(client, info, spec)
@@ -1172,7 +1217,7 @@ def wifi_scan_result(response, ssid):
         if -127 <= signal < 0:
             samples.append(signal)
     return {'ssid': ssid, 'count': len(samples), 'min_dbm': min(samples, default=None),
-            'max_dbm': max(samples, default=None), 'checked_at': datetime.now(JST).isoformat(timespec='seconds')}
+            'max_dbm': max(samples, default=None), 'checked_at': datetime.now().astimezone().isoformat(timespec='seconds')}
 
 
 async def scan_battery_wifi(client):
@@ -1204,9 +1249,9 @@ class ClipUnclear(ClipUnavailable):
     pass
 
 
-def recording_range(key, start_epoch, end_epoch, day=None, saving=False):
+def recording_range(key, start, end, day=None, saving=False):
     """Only request a clip still in the local SD index. Never use a filename as a path."""
-    if key not in CAMERAS or not start_epoch or not end_epoch or end_epoch <= start_epoch:
+    if key not in CAMERAS or not start or not end or end <= start:
         raise ClipNotIndexed
     name = 'recordings.json' if day is None else f'recordings-{day.isoformat()}.json'
     if saving:
@@ -1218,8 +1263,7 @@ def recording_range(key, start_epoch, end_epoch, day=None, saving=False):
     except FileNotFoundError:
         raise ClipNotIndexed from None
     for row in index['clips']:
-        start, end = (datetime.fromisoformat(row[k]).astimezone(JST) for k in ('start', 'end'))
-        if start.timestamp() == start_epoch and end.timestamp() == end_epoch:
+        if (start, end) == tuple(camera_time(datetime.fromisoformat(row[k])) for k in ('start', 'end')):
             return start, end
     raise ClipNotIndexed
 
@@ -1239,6 +1283,11 @@ async def mp4_writer(path, seconds=None):
         process.stdin.close()
         if await process.wait() != 0 or not path.stat().st_size:
             raise ClipUnavailable
+    except (ConnectionError, ClipUnavailable):
+        with suppress(TimeoutError):  # The pipe breaks a moment before FFmpeg ends.
+            if await asyncio.wait_for(process.wait(), 1) == FFMPEG_DRIVE_FULL:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)) from None
+        raise
     finally:
         if process.returncode is None:
             with suppress(ProcessLookupError):
@@ -1442,7 +1491,7 @@ async def inspect_camera(key):
                 async with asyncio.timeout(40):
                     result[label] = await func(client, folder)
             except Exception as e:
-                result['errors'][label] = error_code(e)
+                result['errors'][label] = explain(e)
     save_local(folder / 'summary.json', json.dumps(result, indent=2).encode())
     return result
 
@@ -1458,7 +1507,7 @@ async def still_only(key):
             async with asyncio.timeout(40):
                 result['snapshot'] = await snapshot(client, ROOT / 'output' / key)
         except Exception as e:
-            result['errors']['snapshot'] = error_code(e)
+            result['errors']['snapshot'] = explain(e)
     return result
 
 
@@ -1535,29 +1584,14 @@ def picture_size(battery, profile):
 
 async def view(key, profile='sub'):
     """Pipe BGR frames to the Windows viewer, keeping the source aspect ratio."""
-    stop = threading.Event()
-
-    def wait_for_parent():
-        try:
-            os.read(0, 1)
-        except OSError:
-            pass
-        finally:
-            stop.set()
-
-    if profile == 'main':
-        # The viewer may close this while no picture comes. Do not wait for the next one, so there is time to log out.
-        cancel_when_closed()
-    else:
-        threading.Thread(target=wait_for_parent, daemon=True).start()
+    # The viewer may close this while no picture comes. Do not wait for the next one, so there is time to log out.
+    cancel_when_closed()
     size = picture_size(CAMERAS[key].battery, profile)
     ffmpeg = source = None
     async with camera(key) as (client, _):
         try:
             async with aclosing(live_video(client, profile)) as stream:
                 async for codec, frame in stream:
-                    if stop.is_set():
-                        return
                     if ffmpeg is None:
                         source, ffmpeg = codec, await start_decoder(codec, size)
                     if codec != source:
@@ -1593,8 +1627,8 @@ async def main():
                                            'settings', 'wifi-scan'])
     parser.add_argument('--camera', choices=list(CAMERAS))
     parser.add_argument('--profile', choices=['main', 'sub'], default='sub')
-    parser.add_argument('--start', type=int)
-    parser.add_argument('--end', type=int)
+    parser.add_argument('--start', type=datetime.fromisoformat)
+    parser.add_argument('--end', type=datetime.fromisoformat)
     parser.add_argument('--ticket')
     parser.add_argument('--watch', action='store_true')
     parser.add_argument('--saving', action='store_true')
@@ -1604,7 +1638,7 @@ async def main():
     if args.action in ('calendar', 'settings', 'wifi-scan'):
         if not args.camera:
             parser.error('specify one camera')
-        if args.action == 'calendar' and (args.date is None or args.date.day != 1 or args.date > datetime.now(JST).date()):
+        if args.action == 'calendar' and (args.date is None or args.date.day != 1 or args.date > datetime.now().date()):
             parser.error('calendar requires the first day of a non-future month')
         if args.action == 'wifi-scan' and not CAMERAS[args.camera].battery:
             parser.error('wifi-scan is available for battery cameras')
@@ -1623,18 +1657,22 @@ async def main():
         except asyncio.CancelledError:
             return 2
         except Exception as e:
-            print(error_code(e), file=sys.stderr)
+            print(explain(e), file=sys.stderr)
             return 1
     if args.action == 'history':
-        if not args.camera or args.date is None or args.date > datetime.now(JST).date():
+        if not args.camera or args.date is None or args.date > datetime.now().date():
             parser.error('history requires a camera and a non-future date')
+        if args.watch:
+            cancel_when_closed()
         try:
             # The time limit starts after the camera is connected, because waking it can take long.
             async with camera(args.camera) as (client, _), asyncio.timeout(55):
                 await recordings(client, ROOT / 'output' / args.camera, day=args.date)
             return 0
+        except asyncio.CancelledError:
+            return 2
         except Exception as e:
-            print(error_code(e), file=sys.stderr)
+            print(explain(e), file=sys.stderr)
             return 1
     if args.action == 'playback':
         try:
@@ -1643,7 +1681,7 @@ async def main():
         except asyncio.CancelledError:
             return 2
         except Exception as e:
-            print(error_code(e), file=sys.stderr)
+            print(explain(e), file=sys.stderr)
             return 1
     if args.action == 'view':
         if not args.camera:
@@ -1656,10 +1694,12 @@ async def main():
         except asyncio.CancelledError:
             return 2
         except Exception as e:
-            print(error_code(e), file=sys.stderr)
+            print(explain(e), file=sys.stderr)
             return 1
     if args.action == 'snapshot' and not args.camera:
         parser.error('snapshot requires --camera')
+    if args.watch:
+        cancel_when_closed()
     failed = False
     for key in [args.camera] if args.camera else [k for k, spec in CAMERAS.items() if not spec.battery]:
         try:
@@ -1675,8 +1715,10 @@ async def main():
             else:
                 result = await inspect_camera(key)
                 failed |= bool(result['errors'])
+        except asyncio.CancelledError:
+            return 2
         except Exception as e:
-            result = {'error': error_code(e)}
+            result = {'error': explain(e)}
             failed = True
         print(json.dumps({key: result}), flush=True)
     return int(failed)

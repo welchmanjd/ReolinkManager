@@ -245,6 +245,7 @@ Pythonの環境（.venv フォルダ）がないか、壊れています。READM
 2倍速|Double speed
 AI検知による録画の延長|Extend recording on AI detection
 FFmpegの配置を確認してください|Check the FFmpeg installation
+アプリのあるドライブの空き容量が足りません|The drive with this app is full
 FTPサーバー|FTP server
 FTPサーバーの登録|FTP server configuration
 FTPのリモートディレクトリ|FTP remote directory
@@ -288,23 +289,18 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 カメラ|Camera
 カメラが返した更新情報|Firmware update status reported by camera
 カメラに接続できません。カメラの電源と、PCと同じネットワークにつながっているかを確認してください|Could not connect to the camera. Check that it is powered on and on the same network as this PC.
-カメラの「更新」で録画一覧を取得できます。|Refresh the camera to load its recordings.
 カメラのスピーカー音量|Camera speaker volume
 カメラのユーザーと権限|Camera users and roles
 カメラの時刻|Camera time
 カメラの設定を取得できませんでした|Could not read camera settings
-カメラの設定を読み取る|Read camera settings
 カメラの設定値|Camera settings
 カメラは使用中です|Camera is busy
 カメラ情報と設定|Camera information and settings
 カメラ名|Camera name
 ゲートウェイ|Gateway
-このカメラの静止画・録画一覧・機器情報を更新|Refresh this camera's snapshot, recordings, and details
 この日の録画はありません。|No recordings for this date.
-この日を検索|Search date
 この録画には音声トラックがありません|This recording has no audio track
 コントラスト|Contrast
-さらに前を探す|Find older dates
 サイズ|Size
 サイレン|Siren
 サブネットマスク|Subnet mask
@@ -419,7 +415,6 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 再生|Play
 最小高さ|minimum height
 最小幅|minimum width
-最新24時間|Latest 24 hours
 最大高さ|maximum height
 最大幅|maximum width
 彩度|Saturation
@@ -428,7 +423,6 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 時刻の表示形式|Time format
 自動停止|Auto-stopped
 車両|Vehicle
-取得した期間に録画はありません|No recordings in the searched period
 取得できませんでした|Could not retrieve data
 取得結果を読み込めませんでした|Could not read the response
 充電完了|Fully charged
@@ -514,7 +508,6 @@ credentials.txt の ID と PASSWORD を、カメラのユーザー名とパス�
 優先DNS|Primary DNS
 露出モード|Exposure mode
 録画|Recording
-録画のある日|Dates with recordings
 録画の再生|Recording playback
 録画の上書き・保存期間の選択肢（機器の値）|Overwrite and retention options (device values)
 録画の保存期間|Recording retention
@@ -528,12 +521,22 @@ credentials.txt の ID と PASSWORD を、カメラのユーザー名とパス�
 録画一覧を更新できません|Could not refresh the recording list
 録画開始|Start
 録画終了|End
-録画日|Recording date
-録画日を更新|Refresh dates
-録画日を取得|Find recording dates
-録画日を取得すると、ここから選べます|Find recording dates to select one here
+前の日|Previous day
+次の日|Next day
+日付を選ぶ|Choose a date
+前の月|Previous month
+次の月|Next month
+日,月,火,水,木,金,土|Su,Mo,Tu,We,Th,Fr,Sa
+{0} 録画あり|{0}, has recordings
+{0} 検索待ち|{0}: waiting to search
+緑の日：{0}に録画があります|Green: recordings from {0}
+{0}の録画日を調べています（{1}秒）|Finding recording dates: {0} ({1} s)
+{0}の録画日は、今の操作が終わったら調べます|{0}: dates will be checked when the camera is free
+{0}は未確認|{0}: not checked
+{0}は{1}に確認|{0}: checked {1}
+{0}を調べる|Check {0}
+{0}も調べる|Check {0} too
 録画日を取得できませんでした|Could not find recording dates
-録画日を取得中（{0}秒）|Finding recording dates ({0} s)
 {0}の更新に失敗しました。前回のデータが表示される場合があります。|Refresh failed for {0}. Previously cached data may still be visible.
 　残り {0}:{1:D2}|  {0}:{1:D2} left
 {0} 秒遅れ|{0} s behind
@@ -542,8 +545,6 @@ credentials.txt の ID と PASSWORD を、カメラのユーザー名とパス�
 {0} 未検索|{0}: not searched
 {0}の機器情報と設定|{0} information and settings
 {0}　SDカード録画|{0} SD card recording
-{0:yyyy/MM/dd}　{1:N0}件|{0:yyyy/MM/dd}  ({1:N0})
-{0:yyyy/MM/dd}（日本時間）|{0:yyyy/MM/dd} (Japan time)
 {0}台を更新|Refresh {0}
 {0:N0} 件|{0:N0} recordings
 {0}のキーフレーム間隔（機器の値）|{0} keyframe interval (device value)
@@ -572,10 +573,8 @@ Wi-Fi {0}　電池 {1}|Wi-Fi {0}  Battery {1}
 前回の静止画   {0:MM/dd HH:mm:ss}|Previous snapshot   {0:MM/dd HH:mm:ss}
 {0}（{1:MM/dd HH:mm}）|{0} ({1:MM/dd HH:mm})
 読み取り専用　取得 {0:yyyy/MM/dd HH:mm:ss}|Read-only · Read at {0:yyyy/MM/dd HH:mm:ss}
-未取得 {0}か月|{0} months unavailable
 録画 {0} 件|{0} recordings
 録画 {0} 件（前回）|{0} recordings (previous)
-録画がある日 {0:N0}日|{0:N0} days with recordings
 右下|Bottom right
 上中央|Top center
 {0}（{1}）|{0} ({1})

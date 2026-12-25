@@ -15,7 +15,10 @@ public partial class SaveWindow : Window
     private CancellationTokenSource? _stop;
     private CameraPanel? _waking;
     private bool _closeWhenDone;
+    private readonly HashSet<string> _left = []; // Cameras that cannot be reached. Their other recordings would only fail too.
     internal bool Saving => _stop != null;
+    /// <summary>Whether recordings of this camera are still to be fetched. Between two of them the camera only looks free.</summary>
+    internal bool Needs(CameraPanel camera) => Saving && !_left.Contains(camera.Key) && _items.Any(item => item.Clip.Key == camera.Key && item.State == SaveState.Waiting);
     internal Task Finished { get; private set; } = Task.CompletedTask;
     internal event Action? Changed;
 
@@ -48,7 +51,7 @@ public partial class SaveWindow : Window
         var queue = _items.Where(item => item.State is SaveState.Waiting or SaveState.Failed).ToArray();
         foreach (var item in queue) item.State = SaveState.Waiting;
         var notes = new List<string>();
-        var left = new HashSet<string>(); // Cameras that cannot be reached. Their other recordings would only fail too.
+        _left.Clear();
         var timeouts = new Dictionary<string, int>(); // In a row, for each camera.
         ShowRunning();
         try
@@ -59,7 +62,7 @@ public partial class SaveWindow : Window
             {
                 var item = queue[i];
                 var camera = _cameras.Single(c => c.Key == item.Clip.Key);
-                if (left.Contains(camera.Key)) continue;
+                if (_left.Contains(camera.Key)) continue;
                 ShowItem(item, i + 1, queue.Length);
                 if (item.Twin)
                 {
@@ -71,7 +74,7 @@ public partial class SaveWindow : Window
                 {
                     int late = timeouts[camera.Key] = inTime ? 0 : timeouts.GetValueOrDefault(camera.Key) + 1;
                     if (goOn && late < 2) return;
-                    left.Add(camera.Key);
+                    _left.Add(camera.Key);
                     if (queue.Skip(i + 1).Any(next => next.Clip.Key == camera.Key))
                         notes.Add(Ui.F($"{camera.Label}の残りの録画は、同じ理由で失敗するため飛ばしました。"));
                 }
@@ -100,6 +103,7 @@ public partial class SaveWindow : Window
                 {
                     Fail(item, stage, e.Code, Reason(e));
                     if (e.Code == "FileNotFoundError") { notes.Add(e.Message); break; } // FFmpeg is missing.
+                    if (e.Code == "disk_full") break; // Long recordings of every camera would be received in vain.
                     Answered(inTime: e.Code != "timeout", goOn: !e.EndsCamera);
                 }
                 catch (InvalidDataException e) // The Python environment is missing.

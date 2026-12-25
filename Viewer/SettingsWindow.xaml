@@ -35,7 +35,7 @@
                  Text="{ui:UiText '［ひな形］は対応していない機能の初期値、［無効な値］は機器が返した意味のない数字です。（推定）は項目名などから推測した意味です。'}"/>
     </StackPanel>
     <DataGrid Name="SettingsTable" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
-              HeadersVisibility="Column" MinRowHeight="29" ColumnHeaderHeight="29" Background="White"
+              HeadersVisibility="None" MinRowHeight="29" ColumnHeaderHeight="29" Background="White"
               ScrollViewer.CanContentScroll="True" ScrollViewer.HorizontalScrollBarVisibility="Disabled" VirtualizingPanel.IsVirtualizingWhenGrouping="True" ScrollViewer.ScrollChanged="FitColumns"
               AutomationProperties.Name="{ui:UiText 'カメラの設定値'}">
       <DataGrid.GroupStyle>

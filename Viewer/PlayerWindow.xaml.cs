@@ -589,7 +589,7 @@ public partial class PlayerWindow : Window
             foreach (var camera in history == null ? owner.Cameras : [owner.VerificationCamera(battery: priorityStart == null)])
             {
                 var clip = (history ?? camera.Clips).FirstOrDefault(c => priorityStart is DateTime start
-                    ? c.Start.ToOffset(TimeSpan.FromHours(9)).DateTime == start : c.Seconds >= 8 && c.Seconds <= 35);
+                    ? c.Start == start : c.Seconds >= 8 && c.Seconds <= 35);
                 if (clip == null)
                 {
                     log.WriteLine($"{camera.Key} skipped, no short recording in the current index");
