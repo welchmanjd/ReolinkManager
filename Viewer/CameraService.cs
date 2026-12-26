@@ -68,6 +68,9 @@ internal static class CameraService
     internal static readonly Dictionary<string, bool> SupportedModels = new() { ["RLC-810WA"] = false, ["Argus 3 Ultra"] = true };
     /// <summary>Without any camera: what is wrong with cameras.json. LoadCameras sets it.</summary>
     internal static string NoCamerasText { get; private set; } = "";
+    /// <summary>The name of the login file, without its folder, if cameras.json names another one. LoadCameras sets it.</summary>
+    private static string? OtherLoginFile { get; set; }
+    private static string LoginFile => OtherLoginFile ?? "credentials.txt";
     internal static readonly CameraInfo[] Cameras = LoadCameras();
     // Keep in step with WAKE_LIMIT in camera.py. The viewer waits a little longer, so camera.py reports first.
     internal const int WakeSeconds = 120;
@@ -83,7 +86,7 @@ internal static class CameraService
         private readonly List<string> _lines = [];
         private readonly TaskCompletionSource _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Task _reading;
-        private string? _code;
+        private string? _code, _loginProblem;
         internal Task Connected => _connected.Task;
         internal FailureLog Log { get; } = new();
 
@@ -99,6 +102,7 @@ internal static class CameraService
                     {
                         var name = line[1..].Trim();
                         Log.Reported(name);
+                        if (Regex.Match(name, @"\Afailed CredentialsFormatError=([a-z_]+)") is { Success: true } login) _loginProblem = login.Groups[1].Value;
                         if (name == "connected") _connected.TrySetResult();
                         if (name is "connecting" or "waiting" or "connected") stage?.Invoke(name);
                     }
@@ -114,6 +118,9 @@ internal static class CameraService
             catch (TimeoutException) { }
             lock (_lines) return _code = _lines.LastOrDefault() ?? "";
         }
+
+        /// <summary>The text for the code from Error. For a login that cannot be read, it tells what to correct.</summary>
+        internal string Message(string code) => code == "credentials_file" ? LoginProblem(_loginProblem) : FriendlyError(code);
 
         /// <summary>Notes a failure in the log, unless the user stopped it or the app is closing.</summary>
         internal void Failed(string key, string action, Exception e, CancellationToken token)
@@ -141,6 +148,9 @@ internal static class CameraService
         try
         {
             using var config = JsonDocument.Parse(File.ReadAllText(Path.Combine(Root, ".local", "cameras.json")));
+            if (config.RootElement.ValueKind == JsonValueKind.Object && config.RootElement.TryGetProperty("credentials_file", out var login)
+                && login.ValueKind == JsonValueKind.String && login.GetString() is not "credentials.txt" and var path
+                && Path.GetFileName(path) is { Length: > 0 } file) OtherLoginFile = file;
             if (config.RootElement.ValueKind != JsonValueKind.Object || !config.RootElement.TryGetProperty("cameras", out var entries)
                 || entries.ValueKind != JsonValueKind.Object) return [];
             foreach (var entry in entries.EnumerateObject())
@@ -216,7 +226,6 @@ internal static class CameraService
         _ when message.StartsWith("did not find executable at") || message.StartsWith("failed to locate pyvenv.cfg")
             || message.StartsWith("ModuleNotFoundError") || message.StartsWith("ImportError") => PythonProblem,
         "authentication" => Ui.T("認証エラー。入力ファイルを確認してください"),
-        "credentials_file" => Ui.T("認証ファイルが見つからないか形式が違います"),
         "credentials_unedited" => Ui.T("credentials.txt の ID と PASSWORD を、カメラのユーザー名とパスワードに書き換えてください"),
         "camera_config" => Ui.T(".local/cameras.json のカメラ設定を確認してください"),
         "wrong_device" => Ui.T("登録したカメラと一致しません。カメラを交換したり、名前を変えたりした場合は、READMEを見て設定を直してください"),
@@ -230,6 +239,22 @@ internal static class CameraService
         "FileNotFoundError" => Ui.T("FFmpegの配置を確認してください"),
         "disk_full" => Ui.T("アプリのあるドライブの空き容量が足りません"),
         _ => Ui.T("取得できませんでした")
+    };
+
+    /// <summary>What is wrong with the login, by the name that camera.py gives it. Never shows a part of the file.</summary>
+    private static string LoginProblem(string? problem) => problem switch
+    {
+        "missing" when OtherLoginFile != null => Ui.F($"{LoginFile} がありません。.local/cameras.json の credentials_file に書いた名前と置き場所を確認してください。作り直すときは、credentials.example.txt をコピーして使えます"),
+        "missing" => Ui.F($"{LoginFile} がありません。READMEの「準備」の手順4で作ってください"),
+        "encoding" => Ui.F($"{LoginFile} の文字コードがUTF-8ではありません。メモ帳で開き、文字コードをUTF-8にして保存し直してください"),
+        "unreadable" => Ui.F($"{LoginFile} を読み込めません。ほかのアプリで開いていないかを確かめてください"),
+        "user_line" => Ui.F($"{LoginFile} のユーザー名の行を読み取れません。User name / ユーザー名: \"…\" の形で、前後を半角の \" で囲んでください"),
+        "password_line" => Ui.F($"{LoginFile} のパスワードの行を読み取れません。Password / パスワード: \"…\" の形で、前後を半角の \" で囲んでください"),
+        "both_lines" => Ui.F($"{LoginFile} のユーザー名とパスワードの行を読み取れません。READMEの「準備」の手順4の例と同じ形にしてください"),
+        "user_twice" => Ui.F($"{LoginFile} にユーザー名の行が2つ以上あります。1つだけ残してください"),
+        "password_twice" => Ui.F($"{LoginFile} にパスワードの行が2つ以上あります。1つだけ残してください"),
+        "json" => Ui.T(".local/credentials.json を読み取れません。READMEの「準備」の手順4の例と見比べて直してください"),
+        _ => Ui.T("認証ファイルが見つからないか形式が違います")
     };
 
     /// <summary>Without main or sub, the whole recording is fetched for saving. Its row has to be in the save list.</summary>
@@ -263,7 +288,7 @@ internal static class CameraService
             if (process.ExitCode != 0 || !File.Exists(path))
             {
                 var code = await watch.Error();
-                throw new PlaybackDownloadException(code, FriendlyError(code));
+                throw new PlaybackDownloadException(code, watch.Message(code));
             }
             return path;
         }
@@ -321,7 +346,7 @@ internal static class CameraService
         {
             var output = process.StandardOutput.ReadToEndAsync(deadline.Token);
             await process.WaitForExitAsync(deadline.Token);
-            if (process.ExitCode != 0) throw new InvalidDataException(FriendlyError(await watch.Error()));
+            if (process.ExitCode != 0) throw new InvalidDataException(watch.Message(await watch.Error()));
             var result = JsonSerializer.Deserialize<T>(await output, Defaults)
                 ?? throw new InvalidDataException(Ui.T("取得結果を読み込めませんでした"));
             if (result is RecordingCalendar { Unavailable.Length: > 0 })
@@ -345,7 +370,7 @@ internal static class CameraService
         try
         {
             await process.WaitForExitAsync(deadline.Token);
-            if (process.ExitCode != 0) throw new InvalidDataException(FriendlyError(await watch.Error()));
+            if (process.ExitCode != 0) throw new InvalidDataException(watch.Message(await watch.Error()));
             var index = Load<RecordingIndex>(Path.Combine(Root, "output", key), $"recordings-{date}.json");
             return index?.Clips ?? throw new InvalidDataException(Ui.T("検索結果を読み込めませんでした"));
         }
@@ -399,14 +424,14 @@ internal static class CameraService
             if (string.IsNullOrWhiteSpace(text))
             {
                 watch.Log.Write(key, action, code);
-                return FriendlyError(code);
+                return watch.Message(code);
             }
             using var doc = JsonDocument.Parse(text);
             var data = doc.RootElement.GetProperty(key);
             if (data.TryGetProperty("error", out var error))
             {
                 watch.Log.Write(key, action, error.GetString() ?? "");
-                return FriendlyError(error.GetString() ?? "");
+                return watch.Message(error.GetString() ?? "");
             }
             var errors = data.GetProperty("errors");
             watch.Log.Write(key, action, [.. errors.EnumerateObject().Select(part => $"{part.Name}={part.Value}")]);
@@ -450,7 +475,7 @@ internal static class CameraService
         {
             string code = await watch.Error();
             watch.Failed(camera.Key, "live", e, token);
-            return FriendlyError(code);
+            return watch.Message(code);
         }
         catch (OperationCanceledException e) when (!token.IsCancellationRequested)
         {

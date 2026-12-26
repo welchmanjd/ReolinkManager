@@ -481,6 +481,16 @@ Wi-Fi電波強度|Connected Wi-Fi signal
 任意の動き|Any motion
 認証エラー。入力ファイルを確認してください|Authentication failed. Check the credentials file.
 認証ファイルが見つからないか形式が違います|Credentials file missing or invalid
+{0} がありません。READMEの「準備」の手順4で作ってください|{0} is missing. Create it as described in step 4 of "Install and configure" in the README.
+{0} がありません。.local/cameras.json の credentials_file に書いた名前と置き場所を確認してください。作り直すときは、credentials.example.txt をコピーして使えます|{0} is missing. Check the name and place written as credentials_file in .local/cameras.json. To create it again, you can copy credentials.example.txt.
+{0} の文字コードがUTF-8ではありません。メモ帳で開き、文字コードをUTF-8にして保存し直してください|{0} is not saved as UTF-8. Open it in Notepad and save it again with the encoding UTF-8.
+{0} を読み込めません。ほかのアプリで開いていないかを確かめてください|{0} cannot be read. Check whether another app has it open.
+{0} のユーザー名の行を読み取れません。User name / ユーザー名: "…" の形で、前後を半角の " で囲んでください|The user name line in {0} cannot be read. Write it like User name / ユーザー名: "…", with a straight " on both sides.
+{0} のパスワードの行を読み取れません。Password / パスワード: "…" の形で、前後を半角の " で囲んでください|The password line in {0} cannot be read. Write it like Password / パスワード: "…", with a straight " on both sides.
+{0} のユーザー名とパスワードの行を読み取れません。READMEの「準備」の手順4の例と同じ形にしてください|The user name and password lines in {0} cannot be read. Write them like the example in step 4 of "Install and configure" in the README.
+{0} にユーザー名の行が2つ以上あります。1つだけ残してください|{0} has more than one user name line. Keep only one.
+{0} にパスワードの行が2つ以上あります。1つだけ残してください|{0} has more than one password line. Keep only one.
+.local/credentials.json を読み取れません。READMEの「準備」の手順4の例と見比べて直してください|.local/credentials.json cannot be read. Compare it with the example in step 4 of "Install and configure" in the README and correct it.
 credentials.txt の ID と PASSWORD を、カメラのユーザー名とパスワードに書き換えてください|Replace ID and PASSWORD in credentials.txt with your camera's user name and password
 .local/cameras.json のカメラ設定を確認してください|Check the camera configuration in .local/cameras.json
 否|No

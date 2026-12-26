@@ -168,6 +168,16 @@ RLC-810WA 2台とArgus 3 Ultra 1台で開発したときに、分かったこと
 .\.venv\Scripts\python.exe -m unittest -v test_camera
 ```
 
+このテストで確かめるのは、おもにPythonのコードです。`Viewer/` の画面には、自動テストがほとんどありません。画面を直したときは、次のコマンドでビルドできることを確かめてから、実際に動かして確かめてください。
+
+```powershell
+dotnet build .\Viewer\ReolinkManager.csproj -c Release
+```
+
+`Viewer/` を直した結果は、「準備」の手順2の `dotnet publish` をもう一度実行するまで、`app` のアプリに入りません。`camera.py` を直した結果は、保存するとすぐ、`app` のアプリにも効きます。
+
+`ReolinkManager.exe` には、`--verify` で始まる、開発中の確認用の指定があります。`--verify` だけはカメラにつながりませんが、`--verify-live` のように続きがあるものは、本物のカメラにつながることがあります。電池式カメラを起こすものもあります。
+
 ## ファイルの役割
 
 コードを読む人や直す人のための一覧です。画面はC#、カメラとの通信はPythonです。画面はカメラと直接通信せず、`camera.py` を別のプロセスとして起動します。`camera.py` には、カメラの設定を変える命令を入れていません。
@@ -188,6 +198,15 @@ RLC-810WA 2台とArgus 3 Ultra 1台で開発したときに、分かったこと
 | `Viewer/Ui.cs` | 画面の日本語に対応する英語。画面の文を足すときは、ここに訳も足します |
 
 `.cs` を付けていない名前は、画面の配置（`.xaml`）と動き（`.xaml.cs`）の2つのファイルです。
+
+困ったときに、最初に読む場所の例です。左から順にたどります。
+
+| 症状 | 読む順番 |
+|---|---|
+| カメラとのやり取りで、エラーの文が出る | `.local/errors.log` の日時、操作、段階 → `CameraService.cs` の `FriendlyError`、`LoginProblem` → `camera.py` の `error_code`、`explain` |
+| 機器情報の項目が「未取得」になる | `camera.py` の `read_settings` → `SettingsWindow.xaml.cs` の `ShowSettings`。元の項目名は `SettingFields.cs`、細かい項目の意味は `SettingMeanings.cs` |
+| 日を変えたとき、録画が出ない | `MainWindow.xaml.cs` の `ShowDay`、`SearchFreeCameras` → `CameraPanel.xaml.cs` の `ShowKnownDay`、`SearchHistoryAsync` → `CameraService.cs` の `FetchedDay`、`SearchDay` → `camera.py` の `recordings` |
+| 録画をまとめて保存すると、途中で止まる | `SaveWindow.xaml.cs` の `SaveAsync` → `CameraPanel.xaml.cs` の `FetchToSave` → `CameraService.cs` の `Download` → `camera.py` の `playback`、`save_clip`、`error_code`。保存先への移動と失敗の記録は `SaveFiles.cs` |
 
 ## ライセンス
 

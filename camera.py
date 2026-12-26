@@ -90,12 +90,14 @@ BATTERY_WIFI_SSID = CAMERA_CONFIG.get('battery_wifi_ssid') or ''
 # The two lines to read from it: the placeholder in credentials.example.txt, the way it is written there, and the older way.
 LOGIN_LINES = (('ID', (r'^User name(?: / ユーザー名)?: "([^\r\n]+)"[ \t]*$', r'ユーザー名は「([^\r\n]+)」[。 \t]*$')),
                ('PASSWORD', (r'^Password(?: / パスワード)?: "([^\r\n]+)"[ \t]*$', r'パスワードは「([^\r\n]+)」[。 \t]*$')))
+# What can be wrong with the login. Keep in step with LoginProblem in CameraService.cs. Only these names are reported.
+LOGIN_PROBLEMS = ('missing', 'encoding', 'unreadable', 'user_line', 'password_line', 'both_lines', 'user_twice', 'password_twice', 'json')
 # Device responses, identifiers, credentials and images must never reach the log.
 logging.disable(logging.CRITICAL)
 
 
 class CredentialsFormatError(Exception):
-    pass
+    """The login cannot be read. The argument is one of LOGIN_PROBLEMS, for the viewer and its log."""
 
 
 class CredentialsUnedited(Exception):
@@ -163,7 +165,7 @@ def remember_address(key, spec, address):
 def stored_login(entry):
     login = entry.get('username'), entry.get('password')
     if not all(isinstance(value, str) and value for value in login):
-        raise CredentialsFormatError
+        raise CredentialsFormatError('json')
     return login
 
 
@@ -172,30 +174,40 @@ def credentials(key):
 
     An incomplete entry is an error. The shared password must not reach a camera that has its own.
     """
-    try:
-        stored = LOCAL / 'credentials.json'
-        if stored.is_file():
+    stored = LOCAL / 'credentials.json'
+    if stored.is_file():
+        try:
             logins = json.loads(stored.read_text(encoding='utf-8-sig'))
-            own = logins.get('cameras', {}) if isinstance(logins, dict) else None
-            if not isinstance(own, dict) or not isinstance(own.get(key, {}), dict):
-                raise CredentialsFormatError
-            if key in own:
-                return stored_login(own[key])
-            if 'username' in logins or 'password' in logins:
-                return stored_login(logins)
+        except (OSError, ValueError):
+            raise CredentialsFormatError('json') from None
+        own = logins.get('cameras', {}) if isinstance(logins, dict) else None
+        if not isinstance(own, dict) or not isinstance(own.get(key, {}), dict):
+            raise CredentialsFormatError('json')
+        if key in own:
+            return stored_login(own[key])
+        if 'username' in logins or 'password' in logins:
+            return stored_login(logins)
+    try:
         data = CREDENTIALS.read_text(encoding='utf-8-sig')
-        values, unedited = [], False
-        for placeholder, patterns in LOGIN_LINES:
-            as_in_example, older = (re.findall(pattern, data, re.MULTILINE) for pattern in patterns)
-            if len(as_in_example + older) != 1:
-                raise CredentialsFormatError
-            values += as_in_example + older
-            unedited |= as_in_example == [placeholder]  # In the older way, the same word is a real login.
-        if unedited:
-            raise CredentialsUnedited
-        return tuple(values)
+    except FileNotFoundError:
+        raise CredentialsFormatError('missing') from None
+    except UnicodeError:
+        raise CredentialsFormatError('encoding') from None
     except (OSError, ValueError):
-        raise CredentialsFormatError from None
+        raise CredentialsFormatError('unreadable') from None
+    lines, unedited = [], False
+    for placeholder, patterns in LOGIN_LINES:
+        as_in_example, older = (re.findall(pattern, data, re.MULTILINE) for pattern in patterns)
+        lines.append(as_in_example + older)
+        unedited |= as_in_example == [placeholder]  # In the older way, the same word is a real login.
+    users, passwords = lines
+    if not users or not passwords:
+        raise CredentialsFormatError('password_line' if users else 'user_line' if passwords else 'both_lines')
+    if len(users) > 1 or len(passwords) > 1:
+        raise CredentialsFormatError('user_twice' if len(users) > 1 else 'password_twice')
+    if unedited:
+        raise CredentialsUnedited
+    return users[0], passwords[0]
 
 
 def report(stage):
@@ -217,7 +229,9 @@ def explain(exc):
     while seen is not None and len(kinds) < 4:
         number = next((value for name in ('rspCode', 'winerror', 'errno')
                        if isinstance(value := getattr(seen, name, None), int)), None)
-        kinds.append(type(seen).__name__ + ('' if number is None else f':{number}'))
+        problem = seen.args[0] if isinstance(seen, CredentialsFormatError) and seen.args else None
+        kinds.append(type(seen).__name__ + (f'={problem}' if problem in LOGIN_PROBLEMS else '')
+                     + ('' if number is None else f':{number}'))
         seen = seen.__cause__ or seen.__context__
     report('failed ' + '<'.join(kinds))
     return error_code(exc)

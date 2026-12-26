@@ -304,6 +304,48 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(camera.CredentialsFormatError):
                 camera.credentials('camera1')
 
+    def test_unreadable_login_names_the_problem_but_no_value(self):
+        text, stored = self.root / 'login.txt', self.root / 'credentials.json'
+        user, password = 'User name / ユーザー名: "sample"\n', 'Password / パスワード: "dummy"\n'
+        viewer = (Path(__file__).parent / 'Viewer' / 'CameraService.cs').read_text(encoding='utf-8')
+        for problem in camera.LOGIN_PROBLEMS:
+            self.assertIn(f'"{problem}" =>', viewer)
+        for argument in (password, 'user_line dummy', None):  # Anything but one of the names stays out of the log.
+            with patch('sys.stderr', StringIO()) as reported:
+                camera.explain(camera.CredentialsFormatError(argument))
+            self.assertEqual(reported.getvalue(), '@failed CredentialsFormatError\n')
+
+        def check(problem, cause=''):
+            with self.subTest(problem), patch('sys.stderr', StringIO()) as reported:
+                with self.assertRaises(camera.CredentialsFormatError) as caught:
+                    camera.credentials('camera1')
+                self.assertEqual(camera.explain(caught.exception), 'credentials_file')
+                # The whole line, so neither the user name nor the password can be in it.
+                self.assertEqual(reported.getvalue(), f'@failed CredentialsFormatError={problem}{cause}\n')
+
+        check('missing', '<FileNotFoundError:2')
+        for data, problem in ((user.replace('e"', 'e') + password, 'user_line'), (user.replace('"', '”') + password, 'user_line'),
+                              (user.replace('sample', '') + password, 'user_line'), (password, 'user_line'),
+                              (user + password.replace(': ', '：'), 'password_line'), (user + password.replace('"', ''), 'password_line'),
+                              ('', 'both_lines'), ((user + password).replace('"', ''), 'both_lines'),
+                              (user * 2 + password, 'user_twice'), (user + 'ユーザー名は「other」\n' + password, 'user_twice'),
+                              (user + password * 2, 'password_twice'), (user * 2, 'password_line')):
+            text.write_text(data, encoding='utf-8')
+            check(problem)
+        for encoding in ('cp932', 'utf-16'):
+            text.write_text(user + password, encoding=encoding)
+            check('encoding', '<UnicodeDecodeError')
+        with patch.object(Path, 'read_text', side_effect=PermissionError(13, 'x')):
+            text.touch()
+            with self.assertRaises(camera.CredentialsFormatError) as caught:
+                camera.credentials('camera1')
+            self.assertEqual(caught.exception.args, ('unreadable',))
+            self.assertIn('unreadable', camera.LOGIN_PROBLEMS)
+        text.write_text(user + password, encoding='utf-8')  # A good text file does not hide a problem in credentials.json.
+        for data, cause in (('{', '<JSONDecodeError'), ('[]', ''), ('{"username": "sample"}', ''), ('{"cameras": {"camera1": {"password": "dummy"}}}', '')):
+            stored.write_text(data, encoding='utf-8')
+            check('json', cause)
+
     async def test_unedited_login_file_never_connects(self):
         (self.root / 'login.txt').write_bytes((Path(__file__).parent / 'credentials.example.txt').read_bytes())
         with patch.object(camera, 'Host') as host:

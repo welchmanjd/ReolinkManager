@@ -163,6 +163,16 @@ The settings files are not encrypted, so anyone who can read the folder can read
 
 Run the local tests with `.\.venv\Scripts\python.exe -m unittest -v test_camera`. The tests do not require cameras or their configuration.
 
+These tests mainly check the Python code. There are almost no automatic tests for the windows in `Viewer/`. After changing a window, check that it builds with this command, then try it in the running app.
+
+```powershell
+dotnet build .\Viewer\ReolinkManager.csproj -c Release
+```
+
+A change in `Viewer/` does not reach the app in `app` until you run `dotnet publish` in step 2 of "Install and configure" again. A change in `camera.py` is also used by the app in `app` as soon as you save it.
+
+`ReolinkManager.exe` has options for checks during development, which begin with `--verify`. `--verify` alone does not contact a camera, but the longer ones, such as `--verify-live`, can connect to the real cameras. Some of them can wake battery cameras.
+
 ## Source files
 
 This list is for people who read or change the code. The windows are written in C#, and the communication with the cameras in Python. The windows never talk to a camera directly. They start `camera.py` as a separate process. `camera.py` contains no command that changes camera settings.
@@ -183,6 +193,15 @@ This list is for people who read or change the code. The windows are written in 
 | `Viewer/Ui.cs` | English for the Japanese text in the windows. When you add text to a window, add its translation here |
 
 A name without `.cs` stands for two files: the layout (`.xaml`) and the behavior (`.xaml.cs`).
+
+Some examples of where to start when something is wrong. Follow the code from left to right.
+
+| Symptom | Reading order |
+|---|---|
+| An exchange with a camera fails with an error message | The time, action and steps in `.local/errors.log` → `FriendlyError` and `LoginProblem` in `CameraService.cs` → `error_code` and `explain` in `camera.py` |
+| A value in the device information is unavailable | `read_settings` in `camera.py` → `ShowSettings` in `SettingsWindow.xaml.cs`. The original field names are in `SettingFields.cs`, the meanings of the detailed fields in `SettingMeanings.cs` |
+| No recordings appear after choosing another day | `ShowDay` and `SearchFreeCameras` in `MainWindow.xaml.cs` → `ShowKnownDay` and `SearchHistoryAsync` in `CameraPanel.xaml.cs` → `FetchedDay` and `SearchDay` in `CameraService.cs` → `recordings` in `camera.py` |
+| Saving several recordings stops partway | `SaveAsync` in `SaveWindow.xaml.cs` → `FetchToSave` in `CameraPanel.xaml.cs` → `Download` in `CameraService.cs` → `playback`, `save_clip` and `error_code` in `camera.py`. Moving the file to its folder and noting failures is in `SaveFiles.cs` |
 
 ## License
 
