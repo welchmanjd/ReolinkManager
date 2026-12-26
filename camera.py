@@ -1538,10 +1538,28 @@ async def still_only(key):
 
 
 VIDEO_FORMATS = {'H264': 'h264', 'H265': 'hevc'}
+SOUND_RATE = 16000  # samples per second that the viewer gets
+SOUND_WAITING = 32  # frames of 64 ms that may wait for the decoder of the sound
 
 
-async def live_video(client, profile):
-    """Read a single authenticated channel-0 Preview session, video only."""
+class LiveMedia(MediaStream):
+    """The library's decoder, for a stream that goes on for hours instead of a recording.
+
+    It drops sound while it knows no earlier picture. It also drops pictures whose time goes back by up to five minutes,
+    which would happen here whenever the clock of the camera starts again from 0.
+    """
+    _overlap = property(lambda self: False, lambda self, value: None)
+
+    def forget(self):
+        """Drop what was passed on. An empty stand-in for the last picture stays, so that the next sound is kept."""
+        seen = bool(self.video_frames)
+        self.video_frames[:], self.frame_us[:] = ([b''], [0]) if seen else ([], [])
+        for passed_on in (self.i_frame_indices, self._keyframe_times, self.audio_frames, self.audio_us):
+            passed_on.clear()
+
+
+async def live_video(client, profile, hear=None):
+    """Read a single authenticated channel-0 Preview session. hear is called with each AAC frame of the sound, if given."""
     bc = client.baichuan
     code = {'main': 0, 'sub': 1}[profile]
     handle = code * 256
@@ -1554,7 +1572,7 @@ async def live_video(client, profile):
     queue_key = (3, message << 8)
     queue = asyncio.Queue()
     bc._payload_queue[queue_key] = queue
-    media = MediaStream()
+    media = LiveMedia()
 
     async def stop():
         with suppress(Exception):
@@ -1571,14 +1589,13 @@ async def live_video(client, profile):
             if queue.qsize() > 160 or media._pending_len > 8 * 1024 * 1024:
                 raise BufferError
             media.decode_chunk(chunk, final=False)
+            if hear is not None and media.audio_codec == 'aac':
+                for frame in media.audio_frames:
+                    hear(frame)
             for frame in media.video_frames:
-                yield media.video_codec, frame
-            media.video_frames.clear()
-            media.frame_us.clear()
-            media.i_frame_indices.clear()
-            media._keyframe_times.clear()
-            media.audio_frames.clear()
-            media.audio_us.clear()
+                if frame:
+                    yield media.video_codec, frame
+            media.forget()
     finally:
         bc._payload_queue.pop(queue_key, None)
         await to_the_end(stop())
@@ -1608,15 +1625,24 @@ def picture_size(battery, profile):
     return '896:512' if battery else '640:360'
 
 
-async def view(key, profile='sub'):
-    """Pipe BGR frames to the Windows viewer, keeping the source aspect ratio."""
+async def view(key, profile='sub', sound=None):
+    """Pipe BGR frames to the Windows viewer, keeping the source aspect ratio. sound names its pipe for the sound."""
     # The viewer may close this while no picture comes. Do not wait for the next one, so there is time to log out.
     cancel_when_closed()
     size = picture_size(CAMERAS[key].battery, profile)
-    ffmpeg = source = None
+    ffmpeg = source = speaking = None
+    heard = asyncio.Queue(SOUND_WAITING)
+
+    def hear(frame):
+        # The picture never waits for the sound. If the sound is not taken in time, a part of it is left out.
+        with suppress(asyncio.QueueFull):
+            heard.put_nowait(frame)
+
     async with camera(key) as (client, _):
         try:
-            async with aclosing(live_video(client, profile)) as stream:
+            if sound is not None:
+                speaking = asyncio.create_task(send_sound(heard, sound))
+            async with aclosing(live_video(client, profile, hear if sound is not None else None)) as stream:
                 async for codec, frame in stream:
                     if ffmpeg is None:
                         source, ffmpeg = codec, await start_decoder(codec, size)
@@ -1627,12 +1653,56 @@ async def view(key, profile='sub'):
                         await ffmpeg.stdin.drain()
             raise EOFError
         finally:
-            if ffmpeg is not None:
-                ffmpeg.stdin.close()
-                if ffmpeg.returncode is None:
-                    with suppress(ProcessLookupError):
-                        ffmpeg.kill()
-                await ffmpeg.wait()
+            await to_the_end(stop_view(ffmpeg, speaking))
+
+
+async def stop_view(ffmpeg, speaking):
+    """End the decoder of the picture and the task of the sound. A problem with one must not leave the other running."""
+    endings = [stop_decoder(ffmpeg)]
+    if speaking is not None:
+        speaking.cancel()
+        endings.append(asyncio.wait([speaking]))
+    await asyncio.gather(*endings, return_exceptions=True)
+
+
+async def stop_decoder(ffmpeg):
+    if ffmpeg is None:
+        return
+    ffmpeg.stdin.close()
+    if ffmpeg.returncode is None:
+        with suppress(ProcessLookupError):
+            ffmpeg.kill()
+    await ffmpeg.wait()
+
+
+async def send_sound(heard, pipe):
+    """Send the sound of a live view to the viewer. A failure ends only the sound."""
+    ffmpeg = None
+    try:
+        frame = await heard.get()  # Some cameras or settings give no sound at all.
+        ffmpeg = await start_sound_decoder(pipe)
+        while True:
+            ffmpeg.stdin.write(frame)
+            await ffmpeg.stdin.drain()
+            frame = await heard.get()
+    except Exception as e:
+        report('sound_' + type(e).__name__)
+    finally:
+        await to_the_end(stop_decoder(ffmpeg))
+
+
+async def start_sound_decoder(pipe):
+    """AAC to 16-bit PCM for the viewer's Speaker. Keep the rate in step with LiveSound.cs.
+
+    With the probe size of the picture, FFmpeg would hold back the first three seconds.
+    """
+    return await asyncio.create_subprocess_exec(
+        video_tool('ffmpeg'), '-nostdin', '-y', '-loglevel', 'error',
+        '-protocol_whitelist', 'pipe', '-probesize', '32', '-analyzeduration', '0', '-fflags', 'nobuffer',
+        '-f', 'aac', '-i', 'pipe:0', '-f', 's16le', '-ar', str(SOUND_RATE), '-ac', '1', '-flush_packets', '1',
+        '\\\\.\\pipe\\' + pipe,
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 async def start_decoder(codec, size):
@@ -1656,6 +1726,7 @@ async def main():
     parser.add_argument('--start', type=datetime.fromisoformat)
     parser.add_argument('--end', type=datetime.fromisoformat)
     parser.add_argument('--ticket')
+    parser.add_argument('--sound')
     parser.add_argument('--watch', action='store_true')
     parser.add_argument('--saving', action='store_true')
     parser.add_argument('--date', type=date.fromisoformat)
@@ -1714,8 +1785,10 @@ async def main():
             parser.error('view requires --camera')
         if args.profile == 'main' and CAMERAS[args.camera].battery:
             parser.error('view --profile main is available for wired cameras')
+        if args.sound is not None and not re.fullmatch(r'ReolinkManager-[0-9a-f]{32}', args.sound):
+            parser.error('--sound is the name of a pipe of the viewer')
         try:
-            await view(args.camera, args.profile)
+            await view(args.camera, args.profile, args.sound)
             return 0
         except asyncio.CancelledError:
             return 2

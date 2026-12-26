@@ -91,6 +91,8 @@ internal static class CameraService
         private string? _code, _loginProblem;
         internal Task Connected => _connected.Task;
         internal FailureLog Log { get; } = new();
+        /// <summary>The first reason why a live view had no sound. Its picture goes on, so this is not an error of the action.</summary>
+        internal string? NoSound { get; private set; }
 
         internal Progress(Process process, Action<string>? stage) => _reading = Read(process, stage);
 
@@ -104,6 +106,7 @@ internal static class CameraService
                     {
                         var name = line[1..].Trim();
                         Log.Reported(name);
+                        if (name.StartsWith("sound_")) NoSound ??= name;
                         if (Regex.Match(name, @"\Afailed CredentialsFormatError=([a-z_]+)") is { Success: true } login) _loginProblem = login.Groups[1].Value;
                         if (name == "connected") _connected.TrySetResult();
                         if (name is "connecting" or "waiting" or "connected") stage?.Invoke(name);
@@ -112,6 +115,12 @@ internal static class CameraService
                 }
             }
             catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { }
+        }
+
+        internal void NoSpeaker()
+        {
+            Log.Step("sound_speaker");
+            NoSound ??= "sound_speaker";
         }
 
         internal async Task<string> Error()
@@ -450,10 +459,11 @@ internal static class CameraService
     internal static (int Width, int Height) FrameSize(bool battery) => battery ? (896, 512) : (640, 360);
     internal static readonly (int Width, int Height) LargeSize = (2560, 1440);
 
-    internal static async Task<string?> Play(CameraInfo camera, Action<byte[]> onFrame, CancellationToken token,
+    internal static async Task<string?> Play(CameraInfo camera, Action<byte[]> onFrame, LiveSound sound, CancellationToken token,
         Action<string>? stage = null)
     {
-        using var process = Start("view", camera.Key);
+        await using var pipe = LiveSound.OpenPipe(out string pipeName);
+        using var process = Start("view", camera.Key, "--sound", pipeName);
         var watch = new Progress(process, stage);
         var (width, height) = FrameSize(camera.Battery);
         var frame = new byte[width * height * 3];
@@ -461,6 +471,8 @@ internal static class CameraService
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         watch.Limit(deadline, camera.Battery, gap);
         bool shown = false;
+        using var ended = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var playing = Task.Run(() => sound.Play(pipe, watch.NoSpeaker, ended.Token));
         try
         {
             while (!token.IsCancellationRequested)
@@ -484,7 +496,13 @@ internal static class CameraService
             watch.Failed(camera.Key, "live", e, token);
             return Ui.T("ライブ映像の応答がありません");
         }
-        finally { await CloseAsync(process); }
+        finally
+        {
+            ended.Cancel();
+            await Task.WhenAny(playing, Task.Delay(TimeSpan.FromSeconds(2))); // An audio driver that hangs must not keep the app open.
+            await CloseAsync(process);
+            if (watch.NoSound is string problem) watch.Log.Write(camera.Key, "sound", problem);
+        }
         return null;
     }
 

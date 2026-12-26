@@ -495,6 +495,8 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
                          camera.SUPPORTED_MODELS)
         self.assertEqual(int(re.search(r'WakeSeconds = (\d+);', viewer)[1]), camera.WAKE_LIMIT)
         self.assertIn(f'"{camera.WAKE_LIMIT}秒待ちましたが、', viewer)
+        sound = (Path(__file__).parent / 'Viewer/LiveSound.cs').read_text(encoding='utf-8')
+        self.assertEqual(int(re.search(r'int Rate = (\d+);', sound)[1]), camera.SOUND_RATE)
 
     async def test_model_is_compared_only_when_configured(self):
         untested = camera.CameraSpec('192.0.2.20')
@@ -742,7 +744,8 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         async def connect(key):
             yield key, {}
 
-        async def stream(client, profile):
+        async def stream(client, profile, hear):
+            self.assertIsNone(hear)
             asked.append((client, profile))
             yield 'H264', b'picture'
 
@@ -765,6 +768,10 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
             with patch('sys.argv', ['camera.py', 'view', '--camera', 'camera3', '--profile', 'main']), \
                     self.assertRaises(SystemExit):
                 await camera.main()
+            for name in ('', 'C:\\file', '..\\ReolinkManager-' + 'a' * 32, 'ReolinkManager-' + 'A' * 32):
+                with self.subTest(sound=name), patch('sys.argv', ['camera.py', 'view', '--camera', 'camera1', '--sound', name]), \
+                        self.assertRaises(SystemExit):
+                    await camera.main()
             self.assertEqual(asked, [])
 
     def test_error_kinds_are_reported_without_their_texts(self):
@@ -1526,7 +1533,9 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
                     queue.put_nowait(chunk)
 
         class Decoder:
+            forget = camera.LiveMedia.forget
             _pending_len = 0
+            audio_codec = None
             video_codec = 'H264'
 
             def __init__(self):
@@ -1541,7 +1550,7 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
 
         decoders = []
         client = SimpleNamespace(baichuan=SimpleNamespace(_payload_queue={}, send=send))
-        return client, sent, decoders, patch.object(camera, 'MediaStream', Decoder)
+        return client, sent, decoders, patch.object(camera, 'LiveMedia', Decoder)
 
     async def test_live_frames_are_passed_on_once_and_the_stream_is_stopped(self):
         for profile, message in (('main', 0x100), ('sub', 0x101)):
@@ -1552,15 +1561,162 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
             stream = (str((message - 0x100) * 256), profile + 'Stream')
             self.assertEqual(sent, [(3, message, stream), (4, message, stream)])
             self.assertEqual(client.baichuan._payload_queue, {})
-            # Nothing may pile up during hours of live view.
-            self.assertFalse(any(getattr(decoders[0], name) for name in (
-                'video_frames', 'frame_us', 'i_frame_indices', '_keyframe_times', 'audio_frames', 'audio_us')))
+            # Nothing may pile up during hours of live view. The last picture has an empty stand-in.
+            self.assertEqual([getattr(decoders[0], name) for name in (
+                'video_frames', 'frame_us', 'i_frame_indices', '_keyframe_times', 'audio_frames', 'audio_us')], [[b''], [0], [], [], [], []])
         for chunks in ([b'x'] * 170, [b'a', b'huge', b'b']):  # The viewer reads too slowly, or the data makes no sense.
             client, sent, _, stand_in = self.live_camera(chunks)
             with stand_in, self.assertRaises(BufferError):
                 async for _ in camera.live_video(client, 'sub'):
                     pass
             self.assertEqual([command for command, *_ in sent], [3, 4])
+
+    async def test_live_sound_is_passed_on_from_the_first_picture_and_no_picture_is_left_out(self):
+        def picture(time_us, body, key=True):
+            return (b'00dc' if key else b'01dc') + b'H264' + struct.pack('<IIII', len(body), 0, time_us, 0) + body + bytes(-len(body) % 8)
+
+        def sound(body, magic=b'05wb'):
+            return magic + struct.pack('<HH', len(body), len(body)) + body + bytes(-len(body) % 8)
+
+        # Each on its own, as the camera sends them. The library alone would drop all the sound. With the stand-in for the last
+        # picture, it would also drop picture 3, because the clock is about to start again from 0. That takes 71 minutes.
+        chunks = [sound(b'early'), picture(9_000_000, b'picture 1'), sound(b'a'), sound(b'b'), picture(9_100_000, b'picture 2', key=False),
+                  sound(b'c') + picture(4_290_000_000, b'picture 3') + sound(b'd'), sound(b'e')[:6], sound(b'e')[6:],
+                  picture(5_000, b'picture 4'), b'']
+        for hear in (True, False):
+            client, _, _, _ = self.live_camera(chunks)
+            heard = []
+            frames = [frame async for _, frame in camera.live_video(client, 'sub', *([heard.append] if hear else []))]
+            self.assertEqual(frames, [b'picture 1', b'picture 2', b'picture 3', b'picture 4'])
+            self.assertEqual(heard, [b'a', b'b', b'c', b'd', b'e'] if hear else [])
+        client, _, _, _ = self.live_camera([picture(1, b'picture'), sound(b'another kind', b'01wb'), b''])
+        async for _ in camera.live_video(client, 'sub', lambda _: self.fail('only AAC can be decoded')):
+            pass
+
+    async def test_picture_goes_on_when_the_sound_is_stuck_or_fails(self):
+        PIPE = 'ReolinkManager-' + '0' * 32
+
+        def decoder(drain):
+            made = SimpleNamespace(returncode=None, fed=[], ended=[])
+            made.stdin = SimpleNamespace(write=made.fed.append, drain=drain, close=lambda: made.ended.append('close'))
+            made.kill = lambda: made.ended.append('kill')
+            made.wait = AsyncMock(side_effect=lambda: made.ended.append('wait'))
+            return made
+
+        async def frames(client, profile, hear):
+            for number in range(200):
+                hear(b'sound %d' % number)
+                yield 'H264', number
+                await asyncio.sleep(0)
+
+        @asynccontextmanager
+        async def connect(_):
+            yield 'client', {}
+
+        async def stuck():
+            await asyncio.Event().wait()
+
+        for name, drain, start, sounds, problem in (
+                ('taken', AsyncMock(), None, 200, None),
+                ('stuck', stuck, None, 1, None),
+                ('viewer closed the pipe', AsyncMock(side_effect=ConnectionResetError), None, 1, 'ConnectionResetError'),
+                ('no FFmpeg', AsyncMock(), FileNotFoundError(), 0, 'FileNotFoundError')):
+            video, sound = decoder(AsyncMock()), decoder(drain)
+            with self.subTest(name), patch.object(camera, 'cancel_when_closed'), patch.object(camera, 'camera', connect), \
+                    patch.object(camera, 'live_video', frames), patch.object(camera, 'start_decoder', AsyncMock(return_value=video)), \
+                    patch.object(camera, 'start_sound_decoder', AsyncMock(return_value=sound, side_effect=start)) as started, \
+                    patch('sys.stderr', StringIO()) as errors:
+                with self.assertRaises(EOFError):
+                    await asyncio.wait_for(camera.view('camera1', 'sub', PIPE), 5)
+                self.assertEqual(video.fed, list(range(200)))
+                self.assertEqual(video.ended, ['close', 'kill', 'wait'])
+                started.assert_awaited_once_with(PIPE)
+                self.assertEqual(len(sound.fed), sounds)
+                self.assertEqual(sound.ended, [] if start else ['close', 'kill', 'wait'])
+                # The viewer's log tells why there was no sound. The last line without @ stays free for the error code.
+                self.assertEqual(errors.getvalue().split(), [f'@sound_{problem}'] if problem else [])
+
+    async def test_view_ends_the_picture_and_the_sound_whatever_happens_meanwhile(self):
+        for name in ('the viewer closes', 'the picture cannot be ended'):
+            ended, playing, ending, go_on = [], asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            def decoder(which):
+                def close():
+                    if which == 'picture' and name == 'the picture cannot be ended':
+                        raise RuntimeError
+
+                async def wait():
+                    ending.set()
+                    await go_on.wait()
+                    ended.append(which)
+
+                return SimpleNamespace(returncode=None, kill=lambda: None, wait=wait,
+                                       stdin=SimpleNamespace(write=lambda _: None, drain=AsyncMock(), close=close))
+
+            async def start_sound(_):
+                playing.set()
+                return decoder('sound')
+
+            async def frames(client, profile, hear):
+                hear(b'sound')
+                yield 'H264', b'picture'
+                await playing.wait()
+
+            @asynccontextmanager
+            async def connect(_):
+                try:
+                    yield 'client', {}
+                finally:
+                    ended.append('logged out')
+
+            with self.subTest(name), patch.object(camera, 'cancel_when_closed'), patch.object(camera, 'camera', connect), \
+                    patch.object(camera, 'live_video', frames), patch.object(camera, 'start_sound_decoder', start_sound), \
+                    patch.object(camera, 'start_decoder', AsyncMock(return_value=decoder('picture'))):
+                task = asyncio.create_task(camera.view('camera1', 'sub', 'ReolinkManager-' + '0' * 32))
+                await asyncio.wait_for(ending.wait(), 5)
+                if name == 'the viewer closes':
+                    task.cancel()
+                    for _ in range(9):
+                        await asyncio.sleep(0)
+                go_on.set()
+                with self.assertRaises(asyncio.CancelledError if name == 'the viewer closes' else EOFError):
+                    await asyncio.wait_for(task, 5)
+                # The log out comes last, when nothing is left that could still write or play.
+                self.assertEqual((sorted(ended[:-1]), ended[-1:]),
+                                 (['picture', 'sound'] if name == 'the viewer closes' else ['sound'], ['logged out']))
+
+    async def test_sound_reaches_the_pipe_of_the_viewer_without_a_long_wait(self):
+        import _winapi
+        import msvcrt
+        self.small_video('libx264', 'h264')  # Skips the test without FFmpeg.
+        tone = subprocess.run([camera.video_tool('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2:sample_rate=16000',
+                               '-c:a', 'aac', '-f', 'adts', 'pipe:1'], capture_output=True, check=True, timeout=20).stdout
+        frames = []
+        while tone:
+            size = (tone[3] & 3) << 11 | tone[4] << 3 | tone[5] >> 5
+            frames.append(tone[:size])
+            tone = tone[size:]
+        name = f'ReolinkManager-{os.getpid():032x}'
+        handle = _winapi.CreateNamedPipe('\\\\.\\pipe\\' + name, 1, 0, 1, 65536, 65536, 0, 0)  # 1: the viewer only reads.
+        heard = asyncio.Queue()
+        with open(msvcrt.open_osfhandle(handle, os.O_RDONLY), 'rb', buffering=0) as pipe:
+            for frame in frames[:20]:  # Less than the 3 seconds that FFmpeg would hold back with its usual probing.
+                heard.put_nowait(frame)
+            task = asyncio.create_task(camera.send_sound(heard, name))
+            try:
+                pcm = b''
+                async with asyncio.timeout(10):
+                    while len(pcm) < 18 * 2048:  # One frame is 1024 samples of 16 bits. FFmpeg keeps up to one, and one more to be safe.
+                        try:
+                            pcm += await asyncio.to_thread(pipe.read, 4096)
+                        except OSError:  # FFmpeg has not opened the pipe yet.
+                            await asyncio.sleep(0.02)
+            finally:
+                task.cancel()
+                await asyncio.wait([task])
+        self.assertTrue(task.cancelled())
+        samples = struct.unpack(f'<{len(pcm) // 2}h', pcm)
+        self.assertGreater(max(samples[4096:]), 1000)
 
     async def test_view_feeds_one_decoder_and_ends_it(self):
         def decoder():

@@ -299,10 +299,11 @@ public partial class CameraPanel : UserControl
     private bool _windowStarted;
     private Image? _largePicture; // Lies over the card's picture in the large window. Empty while that one is shown.
     private LargeLive? _large;
+    private readonly LiveSound _sound = new();
     internal Task LargeTask { get; private set; } = Task.CompletedTask;
 
-    /// <summary>Shows this card's live picture in a large window. Closing the window stops only a live view that the window
-    /// started. A wired camera gets a second connection for the high quality, see StartLarge.</summary>
+    /// <summary>Shows this card's live picture in a large window, with its sound. Closing the window stops only a live view that
+    /// the window started. A wired camera gets a second connection for the high quality, see StartLarge.</summary>
     private void OpenLiveWindow(object sender, RoutedEventArgs e)
     {
         if (e is MouseButtonEventArgs { ClickCount: > 1 }) return;
@@ -339,12 +340,14 @@ public partial class CameraPanel : UserControl
         _liveWindow.Closed += (_, _) =>
         {
             StopLarge();
+            _sound.WindowClosed();
             _liveWindow = null;
             _largePicture = null;
             if (_windowStarted && Playing) Stop();
             _windowStarted = false;
         };
         _liveWindow.Show();
+        _sound.WindowOpened();
         StartLarge();
     }
 
@@ -651,7 +654,7 @@ public partial class CameraPanel : UserControl
                 var remaining = Math.Max(0, LiveLimit - (int)timer.Elapsed.TotalSeconds);
                 var suffix = IsBattery ? Ui.F($"　残り {remaining / 60}:{remaining % 60:D2}") : "";
                 State.Text = Ui.F($"●  ライブ   {DateTime.Now:HH:mm:ss}{suffix}");
-            }), token, stage);
+            }), _sound, token, stage);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (InvalidDataException e) { error = e.Message; }
