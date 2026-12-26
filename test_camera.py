@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 welchmanjd. Source: https://github.com/welchmanjd/ReolinkManager
 """Local-only regression tests. These never read the user's login file."""
 import asyncio
 from contextlib import asynccontextmanager, nullcontext
@@ -456,6 +458,16 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extra_settings.area_percent('/' * 1340, 120, 67), 100)
         for table, *size in (('/' * 1336, 120, 67), ('*' * 1340, 120, 67), ('', 120, 67), ('/' * 1340, 0, 0), ('AAAA', 60, 33)):
             self.assertIsNone(extra_settings.area_percent(table, *size))
+
+    def test_the_example_in_each_readme_gives_the_result_it_shows(self):
+        folder = Path(__file__).resolve().parent
+        for name in ('README.md', 'README.en.md'):
+            with self.subTest(name):
+                blocks = re.findall(r'```python\n(.*?)```', (folder / name).read_text(encoding='utf-8'), re.DOTALL)
+                example, = [block for block in blocks if 'area_percent' in block]
+                self.assertTrue(example.endswith('# 50\n'), example)
+                done = subprocess.run([sys.executable, '-c', example], cwd=folder, capture_output=True, text=True, timeout=30)
+                self.assertEqual((done.returncode, done.stdout.strip(), done.stderr), (0, '50', ''))
 
     def test_functions_that_the_camera_lacks_are_marked(self):
         raw = {'abilities': {'aitype': str(1 << 1 | 1 << 6), 'ptzType': '0'}, 'ptz': {'PtzGuard.timeout': '60'},

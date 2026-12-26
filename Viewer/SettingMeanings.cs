@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 welchmanjd. Source: https://github.com/welchmanjd/ReolinkManager
 namespace ReolinkManager;
 
 /// <summary>

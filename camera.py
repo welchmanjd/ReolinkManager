@@ -1,4 +1,9 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 welchmanjd. Source: https://github.com/welchmanjd/ReolinkManager
+# Parts are adapted from reolink_aio, Copyright (c) 2023 starkillerOG, MIT License. See THIRD_PARTY_NOTICES.md.
 """Local, read-only client for the Reolink cameras listed in .local/cameras.json."""
+# To use a part of this file in another program, copy the part instead of importing this file. An import reads
+# .local/cameras.json and turns off logging in the whole process. README.en.md lists parts to copy and what they need.
 import argparse
 import asyncio
 import ctypes
@@ -237,6 +242,10 @@ def explain(exc):
     return error_code(exc)
 
 
+# From here to find_by_uid: finding a camera by its UID. To copy this part, also take EVERYONE, WIRED_PORT, the three SWEEP
+# constants, SEARCH_LIMIT and the imports that it uses. It runs on Windows only, because it calls ctypes.windll. It also
+# replaces internal methods of reolink_aio. It was tried with version 0.23.4 only, and may fail with another one.
+# UidConnection is adapted from that library, so keep THIRD_PARTY_NOTICES.md with a copy.
 def keep_receiving(sock):
     """Do not let another device's 'nothing listens on this port' end the receiving.
 
@@ -1331,6 +1340,9 @@ async def fetch_clip(client, start, end, profile, path):
         raise ClipUnavailable
 
 
+# To copy this class, also take ClipUnavailable, ClipUnclear and the imports that it uses. save_clip shows how to feed it,
+# with data from an internal method of reolink_aio. It was tried with version 0.23.4 only.
+# Reading the data in feed is adapted from that library, so keep THIRD_PARTY_NOTICES.md with a copy.
 class RecordingPicker:
     """Takes one whole recording out of a media stream that can also hold parts of its neighbours.
 

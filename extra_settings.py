@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 welchmanjd. Source: https://github.com/welchmanjd/ReolinkManager
 """Read device information that the official app does not show.
 
 Every command in this file only reads. Results keep the device values. The viewer adds the meanings.

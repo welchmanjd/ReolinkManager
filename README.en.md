@@ -147,9 +147,33 @@ Only one camera was measured, only a few times, and the cause of the delay is un
 
 These findings come from developing this viewer with two RLC-810WA cameras and one Argus 3 Ultra. Other models may behave differently.
 
-- **Firewall:** This was tested with the battery camera awake, on one PC, using a receiving port that the existing Windows Firewall rule did not cover. When the camera's IP address was called directly, no answer was received within 20 seconds, both times. When a call containing the UID was broadcast, the answer was received. The camera was also seen answering from a different UDP port than the one that was called. That is the likely reason, but it is not confirmed. Other devices on the same local network can also receive a broadcast that contains the UID.
-- **Receiving UDP:** After sending to an unused UDP port, Python's asyncio on Windows (`ProactorEventLoop`) can stop receiving on that socket. Two Python issues describe this. [The first](https://github.com/python/cpython/issues/91227) was fixed in 3.11.9, 3.12.3, and 3.13.0, and [the second](https://github.com/python/cpython/issues/127057) in 3.13.16 and 3.14.8. In a test with 3.14.2 inside one PC, receiving stopped when two or more packets were sent in a row. It did not stop with `SIO_UDP_CONNRESET` and `SIO_UDP_NETRESET` turned off for the socket. This viewer turns off both on the UDP sockets that it uses to find cameras and to communicate with battery cameras.
-- **Setting values:** The cameras also return default values for functions they lack, and meaningless numbers. For example, an RLC-810WA that the official app showed as connected at 5 GHz still returned `1` as its Wi-Fi channel (`Wifi.channel`). It is safer not to show every returned value as a real setting.
+- **Firewall:** This was tested with the battery camera awake, on one PC, using a receiving port that the existing Windows Firewall rule did not cover. When the camera's IP address was called directly, no answer was received within 20 seconds, both times. When a call containing the UID was broadcast, the answer was received. The camera was also seen answering from a different UDP port than the one that was called. That is the likely reason, but it is not confirmed. Other devices on the same local network can also receive a broadcast that contains the UID. The code for this call is `UidConnection` in `camera.py`.
+- **Receiving UDP:** After sending to an unused UDP port, Python's asyncio on Windows (`ProactorEventLoop`) can stop receiving on that socket. Two Python issues describe this. [The first](https://github.com/python/cpython/issues/91227) was fixed in 3.11.9, 3.12.3, and 3.13.0, and [the second](https://github.com/python/cpython/issues/127057) in 3.13.16 and 3.14.8. In a test with 3.14.2 inside one PC, receiving stopped when two or more packets were sent in a row. It did not stop with `SIO_UDP_CONNRESET` and `SIO_UDP_NETRESET` turned off for the socket. This viewer turns off both on the UDP sockets that it uses to find cameras and to communicate with battery cameras (`keep_receiving` in `camera.py`).
+- **Setting values:** The cameras also return default values for functions they lack, and meaningless numbers. For example, an RLC-810WA that the official app showed as connected at 5 GHz still returned `1` as its Wi-Fi channel (`Wifi.channel`). It is safer not to show every returned value as a real setting. This viewer marks the ones that it can recognize (`assess_settings` in `camera.py`).
+- **Length of recordings:** In 22 recordings from the three cameras, the real length was 0.03 to 1.98 seconds longer than in the list that the camera returns. A request that ends at the time in the list can miss the last part. To save a recording, this viewer asks for 4 more seconds and leaves out the parts that belong to the recordings before and after it (`RecordingPicker` in `camera.py`).
+
+### Using parts of the code
+
+These parts can be copied on their own. They also need the `import` or `using` lines at the top of the file that they use. To find a part, search the file for the name of the function.
+
+| What you want to do | Where | Copy together with | Examples of use |
+|---|---|---|---|
+| Calculate the share of the picture that a detection area covers, from the Base64 table that the camera returns | `area_percent` in [`extra_settings.py`](extra_settings.py) | Nothing | `test_detection_area_ignores_padding_and_rejects_unexpected_tables` in [`test_camera.py`](test_camera.py) |
+| Find the IP address of a camera on the local network from its UID | [`camera.py`](camera.py), from `keep_receiving` to `find_by_uid` | The constants `EVERYONE`, `WIRED_PORT`, `SWEEP_FIRST`, `SWEEP_EVERY`, `SWEEP_LARGEST`, and `SEARCH_LIMIT` | `open_battery` (connect and log in) and `connect_wired` (find the IP address) in [`camera.py`](camera.py). `test_greeting_reaches_every_address_and_continues_with_the_one_that_answers` in [`test_camera.py`](test_camera.py) |
+| Take one recording out of the received data | `RecordingPicker` in [`camera.py`](camera.py) | The exceptions `ClipUnavailable` and `ClipUnclear` | `save_clip` in [`camera.py`](camera.py). `test_whole_recording_is_taken_out_from_between_its_neighbours` in [`test_camera.py`](test_camera.py) |
+| Zoom a WPF image with the wheel and move it by dragging | All of [`Viewer/LiveZoom.cs`](Viewer/LiveZoom.cs) | Nothing. If `ImplicitUsings` is off in your project, add `using System;` and `using System.Linq;` | `OpenLiveWindow` in [`Viewer/CameraPanel.xaml.cs`](Viewer/CameraPanel.xaml.cs) |
+
+The first part can be tried without a camera. Open Python in the top folder of the repository and run this code. In this sample, the top two cells of a 2×2 detection area are active. `wAAA` is that table in Base64, and the result `50` means 50% of the picture.
+
+```python
+from extra_settings import area_percent
+
+print(area_percent("wAAA", width=2, height=2))  # 50
+```
+
+- Copy the parts of `camera.py` that you need instead of importing the file. An import reads `.local/cameras.json` and turns off logging (Python's `logging`) in the whole program.
+- The part that finds a camera by its UID runs on Windows only. It replaces internal methods of reolink_aio, so it may not work with other versions. Both parts of `camera.py` were tried only with reolink_aio 0.23.4.
+- If you publish or distribute copied code, include the copyright and permission notices from [LICENSE](LICENSE). Both parts of `camera.py` contain code adapted from reolink_aio, so include [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) with them as well.
 
 ## Local data
 
@@ -205,4 +229,4 @@ Some examples of where to start when something is wrong. Follow the code from le
 
 ## License
 
-The original project code is available under the [MIT License](LICENSE). Third-party dependencies and tools retain their own licenses. Camera communication uses [reolink_aio](https://github.com/starkillerOG/reolink_aio). [Neolink](https://github.com/thirtythreeforty/neolink) was consulted as a protocol reference during development.
+The original project code is available under the [MIT License](LICENSE). Third-party dependencies and tools retain their own licenses. Camera communication uses [reolink_aio](https://github.com/starkillerOG/reolink_aio). [Neolink](https://github.com/thirtythreeforty/neolink) was consulted as a protocol reference during development. Parts of `camera.py` are adapted from reolink_aio ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

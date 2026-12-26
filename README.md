@@ -148,9 +148,33 @@ Reolinkカメラの静止画、ライブ映像、SDカードの録画、機器�
 
 RLC-810WA 2台とArgus 3 Ultra 1台で開発したときに、分かったことです。ほかの機種では違う可能性があります。
 
-- **ファイアウォール：** 起きている電池式カメラで、Windowsファイアウォールの既存の許可の対象外にした受信ポートを使って、1台のPCで試しました。カメラのIPアドレスへ直接呼びかけると、2回とも、20秒待っても返事を受け取れませんでした。UIDを入れてブロードキャストで呼びかけると、受け取れました。カメラが、呼びかけた先とは別のUDPポートから返事をすることも観測しました。これが理由だと考えていますが、確定はしていません。UIDを入れたブロードキャストは、同じLAN内のほかの機器も受信できます。
-- **UDPの受信：** 使われていないUDPポートへ送ると、Windows版Pythonのasyncio（`ProactorEventLoop`）が、そのソケットの受信をやめることがあります。Pythonには2つの問題が報告されています。[1つ目](https://github.com/python/cpython/issues/91227)は3.11.9、3.12.3、3.13.0で、[2つ目](https://github.com/python/cpython/issues/127057)は3.13.16と3.14.8で修正されました。3.14.2を使ってPCの中だけで試すと、2つ以上続けて送ったときに受信が止まりました。ソケットの `SIO_UDP_CONNRESET` と `SIO_UDP_NETRESET` を無効にすると、止まりませんでした。このアプリも、カメラの探索と電池式カメラとの通信に使うUDPソケットで、この2つを無効にしています。
-- **設定の値：** カメラは、対応していない機能の初期値や、意味のない数字も返します。たとえば、純正アプリに5 GHzで接続中と表示されたRLC-810WAでも、カメラが返すWi-Fiチャンネル（`Wifi.channel`）は `1` でした。値をそのまま設定として表示しないほうが安全です。
+- **ファイアウォール：** 起きている電池式カメラで、Windowsファイアウォールの既存の許可の対象外にした受信ポートを使って、1台のPCで試しました。カメラのIPアドレスへ直接呼びかけると、2回とも、20秒待っても返事を受け取れませんでした。UIDを入れてブロードキャストで呼びかけると、受け取れました。カメラが、呼びかけた先とは別のUDPポートから返事をすることも観測しました。これが理由だと考えていますが、確定はしていません。UIDを入れたブロードキャストは、同じLAN内のほかの機器も受信できます。呼びかけの処理は、`camera.py` の `UidConnection` にあります。
+- **UDPの受信：** 使われていないUDPポートへ送ると、Windows版Pythonのasyncio（`ProactorEventLoop`）が、そのソケットの受信をやめることがあります。Pythonには2つの問題が報告されています。[1つ目](https://github.com/python/cpython/issues/91227)は3.11.9、3.12.3、3.13.0で、[2つ目](https://github.com/python/cpython/issues/127057)は3.13.16と3.14.8で修正されました。3.14.2を使ってPCの中だけで試すと、2つ以上続けて送ったときに受信が止まりました。ソケットの `SIO_UDP_CONNRESET` と `SIO_UDP_NETRESET` を無効にすると、止まりませんでした。このアプリも、カメラの探索と電池式カメラとの通信に使うUDPソケットで、この2つを無効にしています（`camera.py` の `keep_receiving`）。
+- **設定の値：** カメラは、対応していない機能の初期値や、意味のない数字も返します。たとえば、純正アプリに5 GHzで接続中と表示されたRLC-810WAでも、カメラが返すWi-Fiチャンネル（`Wifi.channel`）は `1` でした。値をそのまま設定として表示しないほうが安全です。このアプリは、見分けられたものに印を付けて表示します（`camera.py` の `assess_settings`）。
+- **録画の長さ：** 3台の録画22本を調べると、実際の長さは、カメラが返す一覧の秒数より0.03〜1.98秒長くなっていました。一覧にある終わりの時刻までを頼むと、最後の部分が届かないことがあります。このアプリは、録画を保存するとき、終わりを4秒延ばして受け取り、前後の録画の部分を除きます（`camera.py` の `RecordingPicker`）。
+
+### コードの一部を使うとき
+
+次の部品は、その部分だけをコピーして使えます。ファイルの先頭にある `import` や `using` のうち、部品が使うものも必要です。場所は、ファイルの中を関数の名前で検索すると見つかります。
+
+| やりたいこと | 場所 | 一緒にコピーするもの | 使い方の例 |
+|---|---|---|---|
+| 検知範囲が画面の何%かを、カメラが返すBase64の表から計算する | [`extra_settings.py`](extra_settings.py) の `area_percent` | なし | [`test_camera.py`](test_camera.py) の `test_detection_area_ignores_padding_and_rejects_unexpected_tables` |
+| UIDからLAN内のカメラのIPアドレスを調べる | [`camera.py`](camera.py) の `keep_receiving` から `find_by_uid` まで | 定数 `EVERYONE`、`WIRED_PORT`、`SWEEP_FIRST`、`SWEEP_EVERY`、`SWEEP_LARGEST`、`SEARCH_LIMIT` | [`camera.py`](camera.py) の `open_battery`（接続してログインする）、`connect_wired`（IPアドレスを探す）。[`test_camera.py`](test_camera.py) の `test_greeting_reaches_every_address_and_continues_with_the_one_that_answers` |
+| 受け取ったデータから、目的の録画1本を取り出す | [`camera.py`](camera.py) の `RecordingPicker` | 例外 `ClipUnavailable`、`ClipUnclear` | [`camera.py`](camera.py) の `save_clip`。[`test_camera.py`](test_camera.py) の `test_whole_recording_is_taken_out_from_between_its_neighbours` |
+| WPFの画像を、ホイールで拡大し、ドラッグで動かす | [`Viewer/LiveZoom.cs`](Viewer/LiveZoom.cs) の全体 | なし。プロジェクトの `ImplicitUsings` が無効なら、`using System;` と `using System.Linq;` を足す | [`Viewer/CameraPanel.xaml.cs`](Viewer/CameraPanel.xaml.cs) の `OpenLiveWindow` |
+
+一番上の部品は、カメラがなくても試せます。リポジトリの一番上のフォルダでPythonを開き、次のコードを実行してください。2×2の検知範囲のうち、上の2マスだけが有効な見本です。`wAAA` はその表をBase64にしたもので、結果の `50` は画面の50%を表します。
+
+```python
+from extra_settings import area_percent
+
+print(area_percent("wAAA", width=2, height=2))  # 50
+```
+
+- `camera.py` は、importせずに、必要な部分をコピーしてください。importすると、`.local/cameras.json` を読み、そのプログラム全体のログ出力（Pythonの `logging`）を止めます。
+- UIDで探す部品は、Windows専用です。reolink_aioの内部用の関数を置き換えているため、ほかの版では動かない可能性があります。`camera.py` の2つの部品を試したのは、reolink_aio 0.23.4だけです。
+- コピーしたコードを公開・配布するときは、[LICENSE](LICENSE) の著作権表示と許諾の文も一緒に入れてください。`camera.py` の2つの部品には、reolink_aioのコードを元にした所があるので、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) も入れてください。
 
 ## ローカルデータと開発
 
@@ -210,4 +234,4 @@ dotnet build .\Viewer\ReolinkManager.csproj -c Release
 
 ## ライセンス
 
-このリポジトリの独自コードは [MITライセンス](LICENSE) です。外部の依存ライブラリやツールには各プロジェクトのライセンスが適用されます。カメラとの通信には [reolink_aio](https://github.com/starkillerOG/reolink_aio) を使い、ライブ受信の実装時に [Neolink](https://github.com/thirtythreeforty/neolink) のプロトコル実装を参照しました。
+このリポジトリの独自コードは [MITライセンス](LICENSE) です。外部の依存ライブラリやツールには各プロジェクトのライセンスが適用されます。カメラとの通信には [reolink_aio](https://github.com/starkillerOG/reolink_aio) を使い、ライブ受信の実装時に [Neolink](https://github.com/thirtythreeforty/neolink) のプロトコル実装を参照しました。`camera.py` の一部は、reolink_aioのコードを元にしています（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
